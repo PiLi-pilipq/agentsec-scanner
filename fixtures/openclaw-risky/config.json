@@ -1,0 +1,10 @@
+{
+  "gateway": {
+    "bind": "0.0.0.0",
+    "sandbox": false
+  },
+  "mcp": {
+    "enableAllProjectMcpServers": true
+  },
+  "apiKey": "sk_demo_should_never_be_plaintext_123456"
+}

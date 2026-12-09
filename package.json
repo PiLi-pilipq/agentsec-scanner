@@ -1,0 +1,50 @@
+{
+  "name": "agentsec-scanner",
+  "productName": "AgentSec Scanner",
+  "version": "0.2.1",
+  "private": true,
+  "description": "Local-first desktop security scanner and reversible remediation client for AI agents.",
+  "main": ".vite/build/main.js",
+  "scripts": {
+    "start": "npm run build:worker && electron-forge start",
+    "dev:web": "vite --config vite.renderer.config.mts",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "benchmark:quality": "vitest run tests/benchmark/quality-benchmark.test.ts",
+    "audit:security": "node scripts/audit-electron-security.mjs",
+    "build:worker": "node scripts/build-worker-and-plugin.mjs",
+    "build:renderer": "vite build --config vite.renderer.config.mts",
+    "build": "npm run typecheck && npm run build:worker && npm run build:renderer",
+    "verify": "npm run typecheck && npm run test && npm run audit:security && npm run build:worker && npm run build:renderer",
+    "package": "npm run build:worker && electron-forge package",
+    "make": "npm run build:worker && electron-forge make",
+    "make:mac": "npm run build:worker && electron-forge make --platform=darwin",
+    "make:win": "npm run build:worker && electron-forge make --platform=win32 --arch=x64"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "overrides": {
+    "tar": "7.5.22",
+    "tmp": "0.2.7"
+  },
+  "dependencies": {
+    "@lucide/vue": "^1.31.0",
+    "vue": "^3.5.41",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@electron-forge/cli": "^7.11.2",
+    "@electron-forge/maker-squirrel": "^7.11.2",
+    "@electron-forge/maker-zip": "^7.11.2",
+    "@electron-forge/plugin-vite": "^7.11.2",
+    "@electron-forge/shared-types": "^7.11.2",
+    "@types/node": "^22.14.0",
+    "@vitejs/plugin-vue": "^6.0.8",
+    "electron": "^43.3.0",
+    "typescript": "~5.9.3",
+    "vite": "^8.2.1",
+    "vitest": "^4.1.10",
+    "vue-tsc": "^3.3.9"
+  }
+}

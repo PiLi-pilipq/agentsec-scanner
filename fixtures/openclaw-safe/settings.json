@@ -1,0 +1,9 @@
+{
+  "gateway": {
+    "bind": "127.0.0.1",
+    "sandbox": true
+  },
+  "mcp": {
+    "allowedTools": ["calendar.read"]
+  }
+}

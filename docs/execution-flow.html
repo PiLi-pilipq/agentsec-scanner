@@ -1,0 +1,1012 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentSec Scanner v0.2.1 · 执行流程图</title>
+  <style>
+    :root,
+    [data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #111827;
+      --card: #161f33;
+      --card-hover: #1c2740;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.28);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #38bdf8;
+      --primary-fg: #082f49;
+      --success: #34d399;
+      --warning: #fbbf24;
+      --error: #f87171;
+      --violet: #a78bfa;
+      --shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+    }
+
+    [data-theme="light"] {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --card: #f8fafc;
+      --card-hover: #eff6ff;
+      --border: rgba(15, 23, 42, 0.10);
+      --border-strong: rgba(15, 23, 42, 0.18);
+      --text: #0f172a;
+      --muted: #475569;
+      --primary: #0284c7;
+      --primary-fg: #ffffff;
+      --success: #059669;
+      --warning: #d97706;
+      --error: #dc2626;
+      --violet: #7c3aed;
+      --shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    code, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    /* Header */
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px 22px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .hero-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .hero h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .hero p {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .btn {
+      border: 1px solid var(--border-strong);
+      background: var(--card);
+      color: var(--text);
+      border-radius: 11px;
+      padding: 8px 14px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.16s ease;
+    }
+
+    .btn:hover {
+      border-color: var(--primary);
+      transform: translateY(-1px);
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: transparent;
+    }
+
+    .btn-primary:hover {
+      opacity: 0.92;
+      border-color: transparent;
+    }
+
+    /* Pills */
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+
+    .pill-primary {
+      background: color-mix(in srgb, var(--primary) 14%, transparent);
+      color: var(--primary);
+      border-color: color-mix(in srgb, var(--primary) 30%, transparent);
+    }
+
+    .pill-success {
+      background: color-mix(in srgb, var(--success) 14%, transparent);
+      color: var(--success);
+      border-color: color-mix(in srgb, var(--success) 30%, transparent);
+    }
+
+    .pill-warning {
+      background: color-mix(in srgb, var(--warning) 14%, transparent);
+      color: var(--warning);
+      border-color: color-mix(in srgb, var(--warning) 30%, transparent);
+    }
+
+    .pill-muted {
+      background: color-mix(in srgb, var(--muted) 12%, transparent);
+      color: var(--muted);
+      border-color: var(--border);
+    }
+
+    /* Mode Bar */
+    .mode-bar {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+
+    .mode-btn {
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 7px 14px;
+      border-radius: 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+
+    .mode-btn:hover {
+      border-color: var(--primary);
+    }
+
+    .mode-btn.active {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+
+    /* Main Grid */
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.85fr) minmax(300px, 0.95fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 1080px) {
+      .layout {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .diagram-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    /* Layer Section */
+    .layer {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .layer-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .layer-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+
+    /* Bridge Divider */
+    .bridge {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .bridge::before,
+    .bridge::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border-strong);
+    }
+
+    .bridge span {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px 12px;
+      text-align: center;
+    }
+
+    /* Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .grid-5 {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    @media (max-width: 860px) {
+      .grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-3 { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 600px) {
+      .grid-2, .grid-5 { grid-template-columns: 1fr; }
+    }
+
+    /* Pipeline Box */
+    .pipeline-box {
+      background: var(--bg);
+      border: 1px dashed var(--border-strong);
+      border-radius: 14px;
+      padding: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .pipeline-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .pipeline-head strong {
+      color: var(--primary);
+      letter-spacing: 0.02em;
+    }
+
+    /* Flow Node */
+    @keyframes nodePulse {
+      0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--primary) 42%, transparent); }
+      50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--primary) 0%, transparent); }
+    }
+
+    .flow-node {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 12px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, opacity 0.2s ease, background-color 0.16s ease;
+    }
+
+    .flow-node:hover {
+      background: var(--card-hover);
+      border-color: var(--primary);
+      transform: translateY(-2px);
+    }
+
+    .flow-node.is-selected {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 30%, transparent);
+    }
+
+    .flow-node.is-playing {
+      border-color: var(--primary);
+      animation: nodePulse 1.3s ease-in-out infinite;
+    }
+
+    .flow-node.is-dimmed {
+      opacity: 0.30;
+    }
+
+    .flow-node.is-optional {
+      border-style: dashed;
+      border-color: color-mix(in srgb, var(--warning) 60%, var(--border));
+    }
+
+    .node-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    .node-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: color-mix(in srgb, var(--primary) 15%, transparent);
+      color: var(--primary);
+    }
+
+    .node-tag.success {
+      background: color-mix(in srgb, var(--success) 15%, transparent);
+      color: var(--success);
+    }
+
+    .node-tag.warning {
+      background: color-mix(in srgb, var(--warning) 15%, transparent);
+      color: var(--warning);
+    }
+
+    .node-file {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .node-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .node-desc {
+      margin: 0;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.48;
+    }
+
+    /* Side Inspector */
+    .side-col {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      position: sticky;
+      top: 16px;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .detail-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .detail-desc {
+      margin: 0;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+
+    .meta-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+    }
+
+    .meta-label {
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .meta-val {
+      color: var(--text);
+      word-break: break-word;
+    }
+
+    .guarantees {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .guarantees li {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+    }
+
+    .guarantees b {
+      color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Header -->
+    <header class="hero">
+      <div>
+        <div class="hero-badges">
+          <span class="pill pill-primary">AgentSec Scanner v0.2.1</span>
+          <span class="pill pill-success">默认离线只读</span>
+          <span class="pill pill-muted">23 项分析器 · Ed25519 签名插件</span>
+        </div>
+        <h1>本地智能体安全扫描平台 · 执行流程图</h1>
+        <p>单文件离线交互文档（随仓库同步维护）· 点击任意节点查看源码路径与安全边界。</p>
+      </div>
+      <div class="hero-actions">
+        <button id="playBtn" type="button" class="btn btn-primary">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <span id="playBtnLabel">演示扫描流</span>
+        </button>
+        <button id="themeBtn" type="button" class="btn">切换浅色主题</button>
+        <button id="resetBtn" type="button" class="btn">重置视角</button>
+      </div>
+    </header>
+
+    <!-- Scenario Filter Bar -->
+    <div class="mode-bar">
+      <button data-mode="all" class="mode-btn active">全链路总览</button>
+      <button data-mode="scan" class="mode-btn">单扫 / 全机体检流</button>
+      <button data-mode="resilience" class="mode-btn">取消 / 重启状态恢复 (P0.2)</button>
+      <button data-mode="remediate" class="mode-btn">SARIF 导出 &amp; 可逆修复闭环</button>
+      <button data-mode="optional" class="mode-btn">可选增强 (OSV / Ollama)</button>
+    </div>
+
+    <!-- Main Layout -->
+    <div class="layout">
+      <div class="diagram-col">
+
+        <!-- Layer 1 -->
+        <section class="layer">
+          <div class="layer-head">
+            <h2 class="layer-title">
+              <span class="dot" style="background: var(--primary);"></span>
+              Layer 1 · 桌面渲染层 (Electron Renderer)
+            </h2>
+            <span class="pill pill-muted mono">sandbox: true · 无 fs/绝对路径</span>
+          </div>
+          <div class="grid-3">
+            <div class="flow-node" data-id="ui-discover">
+              <div class="node-top">
+                <span class="node-tag mono">STEP 1</span>
+                <span class="node-file mono">Discovery / Home</span>
+              </div>
+              <div class="node-title">资产发现与扫描入口</div>
+              <p class="node-desc">触发本机智能体发现、手动选目录，发起单目标扫描或一键全机体检。</p>
+            </div>
+            <div class="flow-node" data-id="ui-progress">
+              <div class="node-top">
+                <span class="node-tag mono">LIVE</span>
+                <span class="node-file mono">ScanProgressView</span>
+              </div>
+              <div class="node-title">5 阶段实时进度与取消</div>
+              <p class="node-desc">订阅 Worker 进度事件流，支持随时点击即时取消扫描。</p>
+            </div>
+            <div class="flow-node" data-id="ui-results">
+              <div class="node-top">
+                <span class="node-tag success mono">OUTPUT</span>
+                <span class="node-file mono">ResultsView</span>
+              </div>
+              <div class="node-title">覆盖率联动研判台</div>
+              <p class="node-desc">部分覆盖自动封顶 85 分；支持 OWASP 分布、分栏研判、忽略、导出 SARIF 与修复。</p>
+            </div>
+          </div>
+        </section>
+
+        <div class="bridge"><span class="mono">IPC invoke / scan-progress 事件流（仅传递脱敏 ID 与相对路径）</span></div>
+
+        <!-- Layer 2 -->
+        <section class="layer">
+          <div class="layer-head">
+            <h2 class="layer-title">
+              <span class="dot" style="background: var(--violet);"></span>
+              Layer 2 · 主进程与子进程调度 (Electron Main)
+            </h2>
+            <span class="pill pill-muted mono">contextBridge · NDJSON stdio</span>
+          </div>
+          <div class="grid-2">
+            <div class="flow-node" data-id="main-ipc">
+              <div class="node-top">
+                <span class="node-tag mono">IPC</span>
+                <span class="node-file mono">preload.ts · main.ts</span>
+              </div>
+              <div class="node-title">白名单路由与系统对话框</div>
+              <p class="node-desc">处理目录选择、SARIF 文件保存弹窗，并拦截所有未授权窗口打开。</p>
+            </div>
+            <div class="flow-node" data-id="main-worker-client">
+              <div class="node-top">
+                <span class="node-tag warning mono">SUPERVISOR</span>
+                <span class="node-file mono">worker-client.ts</span>
+              </div>
+              <div class="node-title">Worker 生命周期与超时/取消管控</div>
+              <p class="node-desc">通过 NDJSON 通信；取消或超时时立即终止旧 Worker，下次请求自动拉起新进程。</p>
+            </div>
+          </div>
+        </section>
+
+        <div class="bridge"><span class="mono">ELECTRON_RUN_AS_NODE=1 · 独立隔离进程 (dist-worker/worker.cjs)</span></div>
+
+        <!-- Layer 3 -->
+        <section class="layer">
+          <div class="layer-head">
+            <h2 class="layer-title">
+              <span class="dot" style="background: var(--success);"></span>
+              Layer 3 · 隔离扫描 Worker 与状态持久化
+            </h2>
+            <span class="pill pill-success mono">AGENTSEC_DATA_DIR</span>
+          </div>
+
+          <div class="grid-2">
+            <div class="flow-node" data-id="worker-state">
+              <div class="node-top">
+                <span class="node-tag success mono">PERSIST · P0.2</span>
+                <span class="node-file mono">state-store.ts</span>
+              </div>
+              <div class="node-title">状态持久化与重启恢复</div>
+              <p class="node-desc">0600 原子写入 <code class="mono">worker-state.json</code>，重启自动恢复最近 40 条扫描结果与手动目录。</p>
+            </div>
+            <div class="flow-node" data-id="worker-discovery">
+              <div class="node-top">
+                <span class="node-tag mono">DISCOVER</span>
+                <span class="node-file mono">discovery.ts</span>
+              </div>
+              <div class="node-title">38+ 适配器发现 + 手动目录合并</div>
+              <p class="node-desc">识别 OpenClaw / Codex / Claude / Cursor / Antigravity 等，重扫自动保留有效手动目录。</p>
+            </div>
+          </div>
+
+          <div class="pipeline-box">
+            <div class="pipeline-head">
+              <strong>单目标静态扫描流水线 (scanner.ts)</strong>
+              <span class="mono" style="color: var(--muted);">5 Phases · 23 Analyzers</span>
+            </div>
+            <div class="grid-5">
+              <div class="flow-node" data-id="phase-1">
+                <span class="node-tag mono" style="width: fit-content;">Phase 1</span>
+                <div class="node-title">BFS 资产编目</div>
+                <p class="node-desc">过滤缓存目录、图片/字体素材、符号链接与超限文件。</p>
+              </div>
+              <div class="flow-node" data-id="phase-2">
+                <span class="node-tag mono" style="width: fit-content;">Phase 2</span>
+                <div class="node-title">L1 核心引擎 (19)</div>
+                <p class="node-desc">JSONC/TOML 配置、子代理权限、MCP/Skill/插件台账、隐写/最小权限、数据流、SQLite、Rug-Pull。</p>
+              </div>
+              <div class="flow-node is-optional" data-id="phase-osv">
+                <span class="node-tag warning mono" style="width: fit-content;">可选增强</span>
+                <div class="node-title">OSV / 近期会话抽样</div>
+                <p class="node-desc">默认关闭；按需开启 OSV CVE 查询与 sessions/conversations 脱敏抽样。</p>
+              </div>
+              <div class="flow-node" data-id="phase-4">
+                <span class="node-tag mono" style="width: fit-content;">Phase 4</span>
+                <div class="node-title">毒性链 &amp; Ollama</div>
+                <p class="node-desc">跨组件 Toxic Flow 关联；可选本机 127.0.0.1 复核（≤5 条）。</p>
+              </div>
+              <div class="flow-node" data-id="phase-5">
+                <span class="node-tag success mono" style="width: fit-content;">Phase 5</span>
+                <div class="node-title">四态 Diff &amp; 覆盖落盘</div>
+                <p class="node-desc">稳定指纹对比新增/仍在/已解决/未覆盖，判定 complete/partial 并落盘。</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="flow-node" data-id="worker-sarif">
+              <div class="node-top">
+                <span class="node-tag mono">EXPORT</span>
+                <span class="node-file mono">sarif.ts</span>
+              </div>
+              <div class="node-title">OASIS SARIF 2.1.0 导出</div>
+              <p class="node-desc">附带 OWASP 标签与脱敏证据；取消/重启后依然可直接读取持久化结果导出。</p>
+            </div>
+            <div class="flow-node" data-id="worker-remediation">
+              <div class="node-top">
+                <span class="node-tag warning mono">REVERSIBLE</span>
+                <span class="node-file mono">remediation.ts</span>
+              </div>
+              <div class="node-title">可逆修复（停用 MCP / 收紧权限）与回滚</div>
+              <p class="node-desc">单项确认预览 → 原子备份原配置 → 停用单个 MCP / 0600 权限 → 自动复扫四态验证 → 一键恢复。</p>
+            </div>
+          </div>
+        </section>
+
+        <div class="bridge"><span class="mono">Phase 3 调用 · Ed25519 验签 + SHA-256 完整性校验 (deep-plugin.ts)</span></div>
+
+        <!-- Layer 4 -->
+        <section class="layer">
+          <div class="layer-head">
+            <h2 class="layer-title">
+              <span class="dot" style="background: var(--warning);"></span>
+              Layer 4 · L2 独立签名深度插件 (deep-analyzer.cjs)
+            </h2>
+            <span class="pill pill-warning mono">P1.1 诚实降级 · 6,000 文件 / 1 MiB 限制</span>
+          </div>
+          <div class="grid-3">
+            <div class="flow-node" data-id="deep-verify">
+              <span class="node-tag mono" style="width: fit-content;">VERIFY</span>
+              <div class="node-title">签名与越界防护</div>
+              <p class="node-desc">校验清单 Ed25519 签名、入口哈希，并禁止插件返回越界证据路径。</p>
+            </div>
+            <div class="flow-node" data-id="deep-engine">
+              <span class="node-tag mono" style="width: fit-content;">ANALYZE</span>
+              <div class="node-title">多条件 YARA &amp; 跨文件追踪</div>
+              <p class="node-desc">组合行为特征、Python/JS 有限跨模块污点、混淆反射检查、ZIP/7z/RAR 归档审查。</p>
+            </div>
+            <div class="flow-node" data-id="deep-degrade">
+              <span class="node-tag warning mono" style="width: fit-content;">DEGRADE</span>
+              <div class="node-title">超限诚实降级回报</div>
+              <p class="node-desc">触发文件上限、超 1 MiB 代码、超 32 MiB 归档或读取失败时返回 <code class="mono">degraded</code> 与原因。</p>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Side Inspector -->
+      <aside class="side-col">
+        <div class="panel">
+          <div class="panel-head">
+            <span>节点详情检查器</span>
+            <span id="detailBadge" class="pill pill-primary mono">Layer 1 · UI</span>
+          </div>
+          <h3 id="detailTitle" class="detail-title">资产发现与扫描入口</h3>
+          <p id="detailDesc" class="detail-desc"></p>
+          <div class="meta-box">
+            <span class="meta-label">核心源码模块</span>
+            <span id="detailFiles" class="meta-val mono"></span>
+          </div>
+          <div class="meta-box">
+            <span class="meta-label">安全边界 / 关键机制</span>
+            <span id="detailGuarantee" class="meta-val"></span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><span>关键工程保障 (已验证)</span></div>
+          <ul class="guarantees">
+            <li>
+              <span class="dot" style="background: var(--success); margin-top: 5px;"></span>
+              <span><b>诚实评分口径：</b>关闭可选 OSV/Ollama 不再误判 partial；核心引擎降级或跳过时评分自动封顶 85。</span>
+            </li>
+            <li>
+              <span class="dot" style="background: var(--primary); margin-top: 5px;"></span>
+              <span><b>重启断点消除：</b>取消/超时杀死 Worker 后，重启自动恢复最近 40 次扫描结果与手动目录。</span>
+            </li>
+            <li>
+              <span class="dot" style="background: var(--warning); margin-top: 5px;"></span>
+              <span><b>深度插件透明降级：</b>触发 6,000 文件或 1 MiB 文本上限时显式上报 <code class="mono">degraded</code> 与原因。</span>
+            </li>
+            <li>
+              <span class="dot" style="background: var(--violet); margin-top: 5px;"></span>
+              <span><b>质量量化基准：</b>25 组正/负标注样例评测（含项目级指令、子代理越权、MCP/Skill/插件台账）Precision 100% / Recall 100% / FPR 0%。</span>
+            </li>
+          </ul>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    const NODE_DATA = {
+      'ui-discover': {
+        badge: 'Layer 1 · UI',
+        title: '资产发现与扫描入口',
+        desc: '应用启动后默认停留在“扫描智能体”页（不自动扫描），列表与侧边栏完全以 Worker 返回的有效目录为准（自动移除已删除的手动目录），并与详情页统一展示“部分覆盖”状态。',
+        files: 'src/renderer/components/AgentDiscoveryView.vue, StatusRail.vue, HomeView.vue, use-scanner.ts',
+        guarantee: 'Renderer 仅持有 targetId 与脱敏名称，永不接触本机真实绝对路径；列表与详情页状态口径完全一致。',
+      },
+      'ui-progress': {
+        badge: 'Layer 1 · Live',
+        title: '5 阶段实时进度与即时取消',
+        desc: '接收主进程转发的 scan-progress 事件（资产编目 → 配置/MCP → Skill/数据流 → 深度插件/记忆 → 报告汇总），支持随时点击取消中止扫描。',
+        files: 'src/renderer/components/ScanProgressView.vue, use-scanner.ts',
+        guarantee: '取消操作直达主进程终止 Worker，同时已完成的旧扫描结果受 WorkerStateStore 保护不失效。',
+      },
+      'ui-results': {
+        badge: 'Layer 1 · P0.1',
+        title: '覆盖率联动研判台 (ResultsView)',
+        desc: '展示动画安全评分环、四态基线 Diff 对比、OWASP 分布、Master-Detail 分栏研判、内置只读上下文高亮预览（自动脱敏密钥）、在系统文件夹中安全定位与「停用单个 MCP」单项确认。',
+        files: 'src/renderer/components/ResultsView.vue, src/worker/finding-inspector.ts',
+        guarantee: '当 coverage.status === "partial" 时评分自动封顶 85；原文预览严格限制在目标目录内并脱敏，文件夹定位通过 showItemInFolder 防止误执行脚本。',
+      },
+      'main-ipc': {
+        badge: 'Layer 2 · Main',
+        title: '白名单 IPC 路由与系统对话框',
+        desc: '通过 contextBridge 暴露受限的 window.agentsec API；目录选择（dialog.showOpenDialog）与 SARIF 保存（dialog.showSaveDialog）均在主进程完成。',
+        files: 'src/preload/preload.ts, src/main/main.ts',
+        guarantee: '严格通过 10 项 Electron 安全基线（contextIsolation、sandbox、CSP、禁 ipcRenderer.send）。',
+      },
+      'main-worker-client': {
+        badge: 'Layer 2 · Supervisor',
+        title: 'Worker 生命周期与超时/取消管控',
+        desc: '以独立 Node 进程拉起 dist-worker/worker.cjs，采用 NDJSON 协议双向通信。遇到取消或超时立即 kill 旧进程并拒绝当前挂起请求。',
+        files: 'src/main/worker-client.ts',
+        guarantee: '下次 IPC 请求到来时自动拉起新 Worker，配合本地持久化实现无感恢复。',
+      },
+      'worker-state': {
+        badge: 'Layer 3 · P0.2',
+        title: '状态持久化与重启恢复 (WorkerStateStore)',
+        desc: '启动时自动从 AGENTSEC_DATA_DIR/worker-state.json 恢复最近 40 条脱敏 ScanResult、已发现目标表及手动添加的目录路径。',
+        files: 'src/worker/state-store.ts, src/worker/index.ts',
+        guarantee: '采用临时文件 + rename 原子写入（0600 权限）与串行写队列，防止并发损坏；消除取消/重启后导出 SARIF 或修复计划失效的问题。',
+      },
+      'worker-discovery': {
+        badge: 'Layer 3 · Discovery',
+        title: '38+ 智能体适配器 + 启发式探测',
+        desc: '覆盖 OpenClaw、Claude Code/Desktop、Codex、Antigravity、Cursor、Windsurf、Trae、WorkBuddy、.agents 等 38+ 用户级路径，并从 ~/.claude.json 与 ~/.codex/config.toml 只读发现含项目级 Agent 配置的代码仓库。',
+        files: 'src/worker/discovery.ts',
+        guarantee: '重新发现时自动合并仍可访问的手动目录，并自动清理已删除的失效手动路径。',
+      },
+      'phase-1': {
+        badge: 'Phase 1 · Catalog',
+        title: 'BFS 优先资产编目与过滤',
+        desc: '按目录优先级广度优先遍历，跳过 .git/node_modules/缓存/历史会话目录，并将图片/字体等静态素材记为 unsupported-type；遇到 extensions/ 与 marketplaces/ 时浅层盘点清单并记录未扫描原因。',
+        files: 'src/worker/scanner.ts',
+        guarantee: '跳过符号链接防逃逸；所有跳过原因（大文件、解析错误、权限不足等）均计入 skipSummary。',
+      },
+      'phase-2': {
+        badge: 'Phase 2 · L1 Core',
+        title: 'L1 核心静态分析引擎 (18 项)',
+        desc: '覆盖 JSONC/TOML 配置语义、MCP 工具投毒与未锁版本包、Skill 提示注入、SkillSpector TP1-TP4 隐写 / LP1-LP4 最小权限 / 孤立字节码、源码数据流、SQLite 只读记忆、明文密钥与 Rug-Pull 基线钉扎。',
+        files: 'src/worker/scanner.ts, advanced-static.ts, source-dataflow.ts, quick-rule-pack.ts, toml-lite.ts',
+        guarantee: '纯本地离线只读执行，不修改任何目标文件；自动附加 OWASP MCP/SKILL Top 10 标准标签。',
+      },
+      'phase-osv': {
+        badge: 'Phase 3 · Optional',
+        title: '可选增强：OSV.dev 供应链 CVE / 近期会话上下文抽样',
+        desc: '按需批量查询 api.osv.dev/v1/querybatch（缓存 24h）；开启会话抽样后，对 sessions/conversations/chats 等目录最多 200 个 ≤512 KiB 文本文件强制执行记忆持久注入、PROMPT_INJECTION_* 提示注入与明文凭据规则。',
+        files: 'src/worker/osv-scanner.ts, src/worker/scanner.ts',
+        guarantee: '均默认关闭（0 网络外联、不触碰聊天记录）；关闭状态归类为可选增强，不会将常规扫描误判为 partial。',
+      },
+      'phase-4': {
+        badge: 'Phase 4 · Correlate',
+        title: '毒性攻击链关联 & 可选本机 Ollama 复核',
+        desc: '关联同一智能体上的“外部不可信输入 + 免确认/高危执行”毒性链路；若用户开启 Ollama，则仅向本机 127.0.0.1:11434 发送脱敏片段复核（最多 5 条）。',
+        files: 'src/worker/advanced-static.ts, src/worker/ollama-judge.ts',
+        guarantee: 'Ollama 严格限定 loopback 回环地址并在发送前自动脱敏密钥。',
+      },
+      'phase-5': {
+        badge: 'Phase 5 · Finalize',
+        title: '覆盖率汇总判定、有效权限组合与 MCP 多层对账落盘',
+        desc: '汇总 25 项分析器对象计数（任一分析器降级即诚实标 partial）、逐插件实扫文件数与依赖数回填、子代理有效权限组合与委托链提权解析、MCP Tools/Resources/Prompts/返回内容审计与多层同名声明冲突核验。',
+        files: 'src/worker/scanner.ts, src/worker/asset-inventory.ts, src/worker/mcp-reconcile.ts, src/worker/state-store.ts',
+        guarantee: '绝不执行目标 MCP 配置命令；审批记录与运行态严格分离；27 条规则级基准测试验证 Precision/Recall/FPR。',
+      },
+      'worker-sarif': {
+        badge: 'Export · SARIF',
+        title: 'OASIS SARIF 2.1.0 标准报告导出',
+        desc: '将指定 scanId 的结果转换为标准 SARIF 2.1.0 JSON，包含规则元数据、OWASP 标签、相对路径与行号定位，交由主进程弹窗保存。',
+        files: 'src/worker/sarif.ts, src/worker/index.ts',
+        guarantee: '从持久化 stateStore 读取扫描结果，即使中途取消过其他扫描仍可正常导出。',
+      },
+      'worker-remediation': {
+        badge: 'Remediation · MCP',
+        title: '可逆修复（停用单个 MCP / 权限收紧）与自动复扫',
+        desc: '支持高危 MCP 单项影响预览与停用（写入 disabled: true 并 0600 备份原 JSON），以及 macOS/Linux 文件权限收紧 0600；应用与回滚后均自动触发复扫并输出四态 Diff 验证结果。',
+        files: 'src/worker/remediation.ts, src/worker/scan-diff.ts',
+        guarantee: '回滚前校验文件 SHA-256 防止覆盖用户手工修改；所有修复与历史扫描记录均本地持久化。',
+      },
+      'deep-verify': {
+        badge: 'Layer 4 · Security',
+        title: 'Ed25519 验签与越界路径校验',
+        desc: '构建时生成临时 Ed25519 密钥对签名 manifest 并将公钥内嵌 Worker；运行时验证签名与入口 SHA-256，且校验插件返回的相对路径不越出 targetRoot。',
+        files: 'src/worker/deep-plugin.ts, scripts/build-worker-and-plugin.mjs',
+        guarantee: '以 ELECTRON_RUN_AS_NODE=1 最小环境变量子进程执行，杜绝任意脚本注入。',
+      },
+      'deep-engine': {
+        badge: 'Layer 4 · Analyze',
+        title: '多条件 YARA、有限跨文件污点与归档审查',
+        desc: '在独立子进程中执行多条件行为特征匹配、Python/JS export→import 有限跨模块污点追踪、混淆反射构造识别，以及 ZIP 加密/嵌套条目与 7z/RAR 文件头审查。',
+        files: 'src/deep-analyzer/index.ts',
+        guarantee: '透传 excludedSubpaths 保持与主扫描一致的排除范围，防止重复扫缓存拖慢速度。',
+      },
+      'deep-degrade': {
+        badge: 'Layer 4 · P1.1',
+        title: '超限诚实降级回报',
+        desc: '精确统计 6,000 文件截断、超 1 MiB 代码/配置跳过、超 32 MiB 归档跳过以及目录/文件读取失败；命中任意一项即返回 status: "degraded" 与中文原因。',
+        files: 'src/deep-analyzer/index.ts',
+        guarantee: '不再静默返回 completed，直接联动主扫描 coverage.status 与结果页评分封顶。',
+      },
+    };
+
+    const SCENARIOS = {
+      all: Object.keys(NODE_DATA),
+      scan: ['ui-discover', 'main-ipc', 'main-worker-client', 'worker-discovery', 'phase-1', 'phase-2', 'deep-verify', 'deep-engine', 'deep-degrade', 'phase-4', 'phase-5', 'ui-progress', 'ui-results'],
+      resilience: ['ui-progress', 'main-worker-client', 'worker-state', 'worker-discovery', 'worker-sarif', 'ui-results'],
+      remediate: ['ui-results', 'main-ipc', 'main-worker-client', 'worker-state', 'worker-sarif', 'worker-remediation', 'phase-1', 'phase-5'],
+      optional: ['ui-discover', 'phase-osv', 'phase-4', 'phase-5', 'ui-results'],
+    };
+
+    const PLAY_SEQUENCE = [
+      'ui-discover', 'main-ipc', 'main-worker-client', 'worker-discovery',
+      'phase-1', 'phase-2', 'phase-osv', 'deep-verify', 'deep-engine',
+      'deep-degrade', 'phase-4', 'phase-5', 'worker-state', 'ui-results', 'worker-sarif',
+    ];
+
+    const nodes = Array.from(document.querySelectorAll('.flow-node'));
+    const modeBtns = Array.from(document.querySelectorAll('.mode-btn'));
+    const themeBtn = document.getElementById('themeBtn');
+    let playTimer = null;
+    let playIdx = -1;
+
+    function selectNode(id) {
+      const info = NODE_DATA[id];
+      if (!info) return;
+      nodes.forEach((n) => n.classList.toggle('is-selected', n.dataset.id === id));
+      document.getElementById('detailBadge').textContent = info.badge;
+      document.getElementById('detailTitle').textContent = info.title;
+      document.getElementById('detailDesc').textContent = info.desc;
+      document.getElementById('detailFiles').textContent = info.files;
+      document.getElementById('detailGuarantee').textContent = info.guarantee;
+    }
+
+    function applyMode(mode) {
+      const activeSet = new Set(SCENARIOS[mode] || SCENARIOS.all);
+      nodes.forEach((n) => n.classList.toggle('is-dimmed', !activeSet.has(n.dataset.id)));
+      modeBtns.forEach((btn) => btn.classList.toggle('active', btn.dataset.mode === mode));
+    }
+
+    function stopPlay() {
+      if (playTimer) {
+        clearInterval(playTimer);
+        playTimer = null;
+      }
+      playIdx = -1;
+      nodes.forEach((n) => n.classList.remove('is-playing'));
+      document.getElementById('playBtnLabel').textContent = '演示扫描流';
+    }
+
+    function togglePlay() {
+      if (playTimer) {
+        stopPlay();
+        return;
+      }
+      applyMode('all');
+      document.getElementById('playBtnLabel').textContent = '停止演示';
+      playIdx = 0;
+      const step = () => {
+        nodes.forEach((n) => n.classList.remove('is-playing'));
+        const id = PLAY_SEQUENCE[playIdx];
+        const el = document.querySelector(`.flow-node[data-id="${id}"]`);
+        if (el) {
+          el.classList.add('is-playing');
+          selectNode(id);
+        }
+        playIdx = (playIdx + 1) % PLAY_SEQUENCE.length;
+      };
+      step();
+      playTimer = setInterval(step, 1400);
+    }
+
+    themeBtn.addEventListener('click', () => {
+      const root = document.documentElement;
+      const next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      root.setAttribute('data-theme', next);
+      themeBtn.textContent = next === 'dark' ? '切换浅色主题' : '切换深色主题';
+    });
+
+    nodes.forEach((node) => {
+      node.addEventListener('click', () => {
+        stopPlay();
+        selectNode(node.dataset.id);
+      });
+    });
+
+    modeBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        stopPlay();
+        applyMode(btn.dataset.mode);
+      });
+    });
+
+    document.getElementById('playBtn').addEventListener('click', togglePlay);
+    document.getElementById('resetBtn').addEventListener('click', () => {
+      stopPlay();
+      applyMode('all');
+      selectNode('ui-discover');
+    });
+
+    applyMode('all');
+    selectNode('ui-discover');
+  </script>
+</body>
+</html>
