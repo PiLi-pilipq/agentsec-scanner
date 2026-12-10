@@ -102,10 +102,10 @@ const CODE_ONLY_SKILL_RULES = new Set([
 ]);
 
 const EXAMPLE_OR_TEMPLATE_FILE_RE = /(?:^|\/)(?:\.env\.(?:example|sample|template)|[^/]+\.(?:example|sample|template))$/i;
-const REFERENCE_DOC_PATH_RE = /(?:^|\/)(?:references|docs|examples|tests|__tests__|fixtures)\//i;
+const REFERENCE_DOC_PATH_RE = /(?:^|\/)(?:references|docs|examples|tests?|__tests__|evals?|fixtures?|benchmarks?)\/|(?:^|\/)test_[^/]+\.(?:py|js|ts)$|\.(?:test|spec)\.(?:[jt]sx?|py)$|(?:^|\/)(?:CHANGELOG|LICENSE|HISTORY|CONTRIBUTING|QUICKSTART|PERFORMANCE)(?:\.[A-Za-z-]+)?\.md$|\.schema\.json$/i;
 
 const SQLITE_EXTENSIONS = new Set(['.sqlite', '.sqlite3', '.db']);
-const SQLITE_TEMP_SIDECAR_RE = /\.(?:sqlite|sqlite3|db)-(?:wal|shm|journal)$|\.(?:map|min\.m?js|bundle\.js)$/i;
+const SQLITE_TEMP_SIDECAR_RE = /\.(?:sqlite|sqlite3|db)-(?:wal|shm|journal)$|\.(?:map|min\.m?js|bundle\.js)$|\.(?:bak|tmp)(?:[-.]|$)|\.(?:lock|guard)$/i;
 const ARCHIVE_EXTENSIONS = new Set(['.zip', '.tar', '.gz', '.tgz', '.7z', '.rar']);
 const BINARY_EXTENSIONS = new Set(['.exe', '.dll', '.dylib', '.so', '.bin', '.dat']);
 const INERT_ASSET_EXTENSIONS = new Set([
@@ -146,7 +146,8 @@ const IGNORED_DIRECTORIES = new Set([
   'webstorage', 'partitions', 'network', 'dictionaries',
   'models', 'binaries', 'native-runtimes', 'toolchain', 'vendor', 'worktrees', 'workspacestorage',
   'file-history', 'shell-snapshots', 'persistent_terminals', 'blobs', 'traces', 'diagnostics',
-  'pending-telemetry', 'sentry',
+  'pending-telemetry', 'sentry', 'browser', 'node_repl', 'visualizations', 'process_manager',
+  'mcp-oauth-locks', 'thread-writer-locks', 'project-metadata-locks',
 ]);
 
 const HIGH_PRIORITY_DIRECTORIES = new Set([
@@ -316,7 +317,7 @@ async function collectFromRoot(
           }
           continue;
         }
-        if (!IGNORED_DIRECTORIES.has(lowerDir)) {
+        if (!IGNORED_DIRECTORIES.has(lowerDir) && !lowerDir.startsWith('backup-')) {
           queues[directoryPriority(entry.name)].push({ dir: fullPath, inSession, inExtension });
         } else if (!inExtension && (EXCLUDED_EXTENSION_DIR_NAMES.has(lowerDir) || EXCLUDED_MARKETPLACE_DIR_NAMES.has(lowerDir))) {
           const areaRelativePath = options.prefix ? `${options.prefix}/${rawRelative}` : rawRelative;
@@ -798,16 +799,27 @@ const analyzeMultiAgentConfig = (data: unknown, relativePath: string): FindingDr
   }
 
   const defaultPermissionMode = String(at(data, 'permissions.defaultMode') ?? at(data, 'defaultMode') ?? '').trim();
+  const normalizedDefaultMode = defaultPermissionMode.toLowerCase();
   if (
-    defaultPermissionMode === 'bypassPermissions'
+    normalizedDefaultMode === 'bypasspermissions'
+    || normalizedDefaultMode === 'dontask'
     || truthy(at(data, 'dangerouslySkipPermissions'))
     || truthy(at(data, 'permissions.dangerouslySkipPermissions'))
   ) {
     findings.push(structuredFinding(
       'CFG-CLAUDE-BYPASS-PERMISSIONS', 'high', 'configuration', '智能体默认跳过工具权限检查',
-      '开启 bypassPermissions 后，高权限终端命令与文件修改可绕过确认直接执行。',
-      '移除 bypassPermissions / dangerouslySkipPermissions 配置，恢复按操作风险分级确认。',
+      '开启 bypassPermissions 或 dontAsk 后，高权限终端命令与文件修改可绕过确认直接执行。',
+      '移除 bypassPermissions / dontAsk / dangerouslySkipPermissions 配置，恢复按操作风险分级确认。',
       relativePath, 'permissions.defaultMode', '检测到默认权限策略设置为跳过权限校验。',
+    ));
+  }
+
+  if (disabled(at(data, 'sandbox.enabled'))) {
+    findings.push(structuredFinding(
+      'CFG-CLAUDE-SANDBOX-DISABLED', 'high', 'configuration', '智能体沙箱隔离被显式关闭',
+      '关闭 sandbox.enabled 后，命令执行将直接暴露宿主文件系统和网络。',
+      '启用 sandbox.enabled: true，并限制可写目录与外联域名。',
+      relativePath, 'sandbox.enabled', '检测到 sandbox.enabled 为关闭状态。',
     ));
   }
 
@@ -816,7 +828,8 @@ const analyzeMultiAgentConfig = (data: unknown, relativePath: string): FindingDr
     const overbroad = permissionAllow.find((item) => {
       const rule = String(item ?? '').trim();
       return rule === '*'
-        || /^(?:Bash|Shell|PowerShell|Cmd)(?:\(\*\))?$/i.test(rule)
+        || /^(?:Bash|Shell|PowerShell|Cmd|Write|Edit)(?:\(\s*\*\s*\))?$/i.test(rule)
+        || /^mcp__\*$/i.test(rule)
         || /^Bash\(\s*(?:\*|sudo|curl|wget|powershell|pwsh|cmd|rm|chmod|nc|python|node)\b/i.test(rule);
     });
     if (overbroad !== undefined) findings.push(structuredFinding(
@@ -1774,7 +1787,7 @@ export async function scanTarget(
       inspected = true;
 
       const baseLower = path.basename(filePath).toLowerCase();
-      if (['package.json', 'package-lock.json', 'requirements.txt', 'uv.lock', 'poetry.lock'].includes(baseLower)) {
+      if (['package.json', 'package-lock.json', 'requirements.txt', 'pyproject.toml', 'uv.lock', 'poetry.lock'].includes(baseLower)) {
         manifestContents.push({ relativePath, content });
       }
 
@@ -1899,7 +1912,16 @@ export async function scanTarget(
             addDrafts(structuredSubAgents.findings, findings, seen, analyzers, agentDefAnalyzer.id);
           }
         }
-        if (data !== undefined && (mcpPath || serverEntries(data).length > 0 || at(data, 'mcp') !== undefined)) {
+        if (
+          data !== undefined
+          && (
+            mcpPath
+            || serverEntries(data).length > 0
+            || at(data, 'mcp') !== undefined
+            || at(data, 'enableAllProjectMcpServers') !== undefined
+            || at(data, 'allowedTools') !== undefined
+          )
+        ) {
           const mcpServerList = serverEntries(data);
           if (mcpServerList.length > 0 && !isMcpSnapshotPath(relativePath)) {
             inventoryExtensions.push(...extractMcpExtensionsFromConfig(mcpServerList, relativePath));
