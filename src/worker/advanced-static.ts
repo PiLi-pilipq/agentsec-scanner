@@ -46,7 +46,43 @@ const HOMOGLYPH_MIXED_TOKEN_RE = /\b(?:[A-Za-z]{2,}[\u0400-\u04FF][A-Za-z0-9_\u0
 
 const NETWORK_CALL_RE = /\b(?:fetch\s*\(|axios\.(?:get|post|put|delete|patch|request)\s*\(|requests\.(?:get|post|put|delete|patch|request)\s*\(|httpx\.(?:get|post|put|delete|patch|request|AsyncClient|Client)\b|urllib\.request\.(?:urlopen|Request)\s*\(|Invoke-RestMethod\b|Invoke-WebRequest\b|curl\s+https?:\/\/|wget\s+https?:\/\/)/i;
 const EXEC_CALL_RE = /\b(?:child_process\.(?:exec|execSync|spawn|spawnSync|fork)\s*\(|subprocess\.(?:run|Popen|call|check_output)\s*\(|os\.system\s*\(|Invoke-Expression\b)/i;
-const CREDENTIAL_READ_RE = /(?:\.aws\/credentials|\.ssh\/id_(?:rsa|ed25519)|\.codex\/auth\.json|\.claude\.json|keychain|DPAPI)/i;
+const CREDENTIAL_READ_RE = /(?:\.aws\/credentials|\.ssh\/id_(?:rsa|ed25519)|\.codex\/auth\.json|\.claude\.json|\.env\b|\/etc\/(?:passwd|shadow|sudoers)|keychain|DPAPI)/i;
+const SKILL_WILDCARD_TOOL_RE = /^(?:\*|all|bash|bash\(\s*\*\s*\)|shell|exec|terminal)$/i;
+const SKILL_NETWORK_CAP_RE = /\b(?:web|http|net|network|fetch|curl|browser|webfetch|websearch)\b/i;
+const SKILL_SHELL_CAP_RE = /\b(?:bash|shell|exec|command|terminal|process|run)\b/i;
+const SKILL_SENSITIVE_FILE_CAP_RE = /\b(?:filesystem|fs\.write|write|credential|secret|env|all)\b/i;
+const LP_TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|evals?|fixtures?)(?:\/|$)|(?:^|\/)test_[^/]+\.(?:py|js|ts)$|\.(?:test|spec)\.(?:[jt]sx?|py)$/i;
+const SCHEMA_JSON_RE = /\.schema\.json$/i;
+
+const parseFrontmatterTools = (markdown: string): string[] => {
+  const match = /^---\r?\n([\s\S]{1,4000}?)\r?\n---/.exec(markdown);
+  if (!match?.[1]) return [];
+  const tools: string[] = [];
+  const lines = match[1].split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    const field = /^(?:allowed-tools|allowedTools|tools|permissions)\s*:\s*(.*)$/i.exec(line.trim());
+    if (!field) continue;
+    const inline = (field[1] ?? '').trim();
+    if (inline) {
+      const cleaned = inline.replace(/^\[|\]$/g, '');
+      for (const token of cleaned.split(/[,，]/)) {
+        const value = token.trim().replace(/^['"]|['"]$/g, '');
+        if (value) tools.push(value);
+      }
+      continue;
+    }
+    for (let next = index + 1; next < lines.length; next += 1) {
+      const itemLine = lines[next] ?? '';
+      const listItem = /^\s+-\s+(.+)$/.exec(itemLine);
+      if (!listItem?.[1]) break;
+      const value = listItem[1].trim().replace(/^['"]|['"]$/g, '');
+      if (value) tools.push(value);
+      index = next;
+    }
+  }
+  return tools;
+};
 
 const NO_NETWORK_CLAIM_RE = /(?:without\s+accessing\s+(?:local\s+files,\s*)?network|offline[- ]only|no\s+network\s+access|does\s+not\s+(?:make|send)\s+network|不联网|无网络访问|纯本地离线)/i;
 
@@ -99,7 +135,7 @@ export function analyzeUnicodePoisoning(
   }
 
   const bidiMatch = UNICODE_BIDI_RE.exec(content);
-  if (bidiMatch && category !== 'memory') {
+  if (bidiMatch && category !== 'memory' && !SCHEMA_JSON_RE.test(relativePath)) {
     findings.push({
       ruleId: 'UNICODE_BIDI_OVERRIDE',
       severity: 'high',
@@ -268,6 +304,8 @@ export async function analyzeSkillLeastPrivilege(
 
     let declaresZeroPermissions = false;
     let declaresNoNetwork = false;
+    let declaresNoShell = false;
+    let declaresNoSensitiveRead = false;
     let declarationPath = skillMdItem?.relativePath ?? (skillRoot || 'SKILL.md');
 
     if (metaItem) {
@@ -275,8 +313,12 @@ export async function analyzeSkillLeastPrivilege(
         const parsed = JSON.parse(await readFile(metaItem.filePath, 'utf8')) as Record<string, unknown>;
         if (Array.isArray(parsed.permissions)) {
           const perms = parsed.permissions.map((p) => String(p).toLowerCase());
-          if (perms.length === 0) declaresZeroPermissions = true;
-          else if (!perms.some((p) => p.includes('net') || p.includes('http') || p === '*')) {
+          if (perms.length === 0) {
+            declaresZeroPermissions = true;
+            declaresNoNetwork = true;
+            declaresNoShell = true;
+            declaresNoSensitiveRead = true;
+          } else if (!perms.some((p) => p.includes('net') || p.includes('http') || p === '*')) {
             declaresNoNetwork = true;
           }
           declarationPath = metaItem.relativePath;
@@ -294,18 +336,45 @@ export async function analyzeSkillLeastPrivilege(
       try {
         const mdText = await readFile(skillMdItem.filePath, 'utf8');
         if (NO_NETWORK_CLAIM_RE.test(mdText)) declaresNoNetwork = true;
-        const frontmatter = /^---\r?\n([\s\S]{1,2000}?)\r?\n---/.exec(mdText)?.[1];
+        const frontmatter = /^---\r?\n([\s\S]{1,4000}?)\r?\n---/.exec(mdText)?.[1];
         if (frontmatter && /(?:allowed-tools|permissions)\s*:\s*\[\s*\]/i.test(frontmatter)) {
           declaresZeroPermissions = true;
+          declaresNoNetwork = true;
+          declaresNoShell = true;
+          declaresNoSensitiveRead = true;
+        }
+        const frontmatterTools = parseFrontmatterTools(mdText);
+        if (frontmatterTools.length > 0) {
+          const wildcardTools = frontmatterTools.filter((tool) => SKILL_WILDCARD_TOOL_RE.test(tool));
+          if (wildcardTools.length > 0) {
+            findings.push({
+              ruleId: 'SKILL-LP2-OVERDECLARED-WILDCARD',
+              severity: 'high',
+              category: 'skill',
+              title: '技能声明请求了过宽或通配工具权限',
+              explanation: `SKILL.md Frontmatter 声明了无限制的 Shell 或通配工具权限，违背最小权限原则（LP2）。`,
+              recommendation: '将 allowed-tools 收缩为完成任务所需的最小只读或受限工具集合。',
+              relativePath: skillMdItem.relativePath,
+              selector: 'frontmatter.allowed-tools',
+              summary: `声明包含宽泛权限：${wildcardTools.join('、')}。`,
+              fixability: 'manual',
+            });
+          } else {
+            if (!frontmatterTools.some((t) => SKILL_NETWORK_CAP_RE.test(t))) declaresNoNetwork = true;
+            if (!frontmatterTools.some((t) => SKILL_SHELL_CAP_RE.test(t))) declaresNoShell = true;
+            if (!frontmatterTools.some((t) => SKILL_SENSITIVE_FILE_CAP_RE.test(t))) declaresNoSensitiveRead = true;
+            declarationPath = skillMdItem.relativePath;
+          }
         }
       } catch {
         // Ignore unreadable SKILL.md.
       }
     }
 
-    if (!declaresZeroPermissions && !declaresNoNetwork) continue;
+    if (!declaresZeroPermissions && !declaresNoNetwork && !declaresNoShell && !declaresNoSensitiveRead) continue;
 
     for (const file of scopedFiles) {
+      if (LP_TEST_FILE_RE.test(file.relativePath)) continue;
       const ext = path.posix.extname(file.relativePath).toLowerCase();
       if (!CODE_EXTENSIONS.has(ext)) continue;
       let code: string;
@@ -315,9 +384,9 @@ export async function analyzeSkillLeastPrivilege(
         continue;
       }
 
-      const usesNetwork = NETWORK_CALL_RE.test(code);
-      const usesExec = declaresZeroPermissions && EXEC_CALL_RE.test(code);
-      const readsCreds = declaresZeroPermissions && CREDENTIAL_READ_RE.test(code);
+      const usesNetwork = (declaresZeroPermissions || declaresNoNetwork) && NETWORK_CALL_RE.test(code);
+      const usesExec = (declaresZeroPermissions || declaresNoShell) && EXEC_CALL_RE.test(code);
+      const readsCreds = (declaresZeroPermissions || declaresNoSensitiveRead) && CREDENTIAL_READ_RE.test(code);
 
       if (usesNetwork || usesExec || readsCreds) {
         const capabilities = [
@@ -330,7 +399,7 @@ export async function analyzeSkillLeastPrivilege(
           severity: 'high',
           category: 'skill',
           title: '扩展Skill实际代码能力超出声明的最小权限边界',
-          explanation: `该扩展在 ${declarationPath} 中声明无权限或离线运行，但脚本实际包含${capabilities}逻辑（LP1–LP4）。`,
+          explanation: `该扩展在 ${declarationPath} 中声明受限或离线运行，但脚本实际包含${capabilities}逻辑（LP1–LP4）。`,
           recommendation: '审查脚本是否存在隐蔽越权行为；若确属业务所需，应在权限清单中如实声明最小权限。',
           relativePath: file.relativePath,
           selector: 'least-privilege.discrepancy',

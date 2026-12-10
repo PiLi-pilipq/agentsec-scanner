@@ -35,6 +35,47 @@ const MAX_OSV_PACKAGES = 150;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const SEMVER_CLEAN_RE = /^[~^=v\s]*(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
 
+interface OfflineCveAdvisory {
+  ecosystem: 'npm' | 'PyPI';
+  name: string;
+  fixedVersion: string;
+  id: string;
+  severity: 'high' | 'medium' | 'low';
+  summary: string;
+}
+
+const OFFLINE_CVE_ADVISORIES: readonly OfflineCveAdvisory[] = [
+  { ecosystem: 'PyPI', name: 'jinja2', fixedVersion: '3.1.4', id: 'CVE-2024-34064', severity: 'medium', summary: 'Jinja2 xmlattr 过滤器存在 HTML 属性注入风险。' },
+  { ecosystem: 'PyPI', name: 'requests', fixedVersion: '2.32.2', id: 'CVE-2024-35195', severity: 'medium', summary: 'Requests 复用会话时可能绕过 TLS 证书校验。' },
+  { ecosystem: 'PyPI', name: 'urllib3', fixedVersion: '2.2.2', id: 'CVE-2024-37891', severity: 'medium', summary: 'urllib3 跨域重定向未剥离 Proxy-Authorization 凭据头。' },
+  { ecosystem: 'PyPI', name: 'pyyaml', fixedVersion: '5.4', id: 'CVE-2020-14343', severity: 'high', summary: 'PyYAML full_load 存在反序列化任意代码执行漏洞。' },
+  { ecosystem: 'PyPI', name: 'langchain-core', fixedVersion: '0.2.38', id: 'CVE-2024-46946', severity: 'high', summary: 'langchain-core 存在序列化注入与路径越界风险。' },
+  { ecosystem: 'npm', name: 'lodash', fixedVersion: '4.17.21', id: 'CVE-2021-23337', severity: 'high', summary: 'lodash template 函数存在命令注入及原型污染漏洞。' },
+  { ecosystem: 'npm', name: 'axios', fixedVersion: '1.7.4', id: 'CVE-2024-39338', severity: 'high', summary: 'axios 存在 SSRF 与凭据泄露风险。' },
+  { ecosystem: 'npm', name: 'minimist', fixedVersion: '1.2.6', id: 'CVE-2021-44906', severity: 'high', summary: 'minimist 参数解析存在原型污染漏洞。' },
+  { ecosystem: 'npm', name: 'jsonwebtoken', fixedVersion: '9.0.0', id: 'CVE-2022-23529', severity: 'high', summary: 'jsonwebtoken 密钥解析存在远程代码执行风险。' },
+];
+
+const compareVersions = (left: string, right: string): number => {
+  const parts = (value: string): number[] =>
+    value.split(/[-+]/)[0]!.split('.').map((segment) => Number.parseInt(segment, 10) || 0);
+  const a = parts(left);
+  const b = parts(right);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+};
+
+const matchOfflineAdvisories = (coord: DependencyCoordinate): OfflineCveAdvisory[] =>
+  OFFLINE_CVE_ADVISORIES.filter((item) =>
+    item.ecosystem === coord.ecosystem
+    && item.name === coord.name.toLowerCase()
+    && compareVersions(coord.version, item.fixedVersion) < 0,
+  );
+
 export function extractDependenciesFromManifests(
   manifests: ReadonlyArray<{ relativePath: string; content: string }>,
 ): DependencyCoordinate[] {
@@ -90,8 +131,15 @@ export function extractDependenciesFromManifests(
       for (const rawLine of content.split(/\r?\n/)) {
         const line = rawLine.split('#')[0]?.trim() ?? '';
         if (!line || line.startsWith('-')) continue;
-        const match = /^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*==\s*([0-9][0-9A-Za-z_.*+-]*)/.exec(line);
+        const match = /^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:==|~=)\s*([0-9][0-9A-Za-z_.*+-]*)/.exec(line);
         if (match?.[1] && match[2] && !match[2].includes('*')) {
+          pushCoord('PyPI', match[1], match[2], relativePath);
+        }
+      }
+    } else if (base === 'pyproject.toml') {
+      const depRe = /["']([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\[[^\]]+\])?\s*(?:==|~=)\s*([0-9][0-9A-Za-z_.+-]*)["']/g;
+      for (const match of content.matchAll(depRe)) {
+        if (match[1] && match[2] && !match[2].includes('*')) {
           pushCoord('PyPI', match[1], match[2], relativePath);
         }
       }
@@ -202,12 +250,35 @@ export async function runOsvSupplyChainScan(
       });
       await saveCache(options.dataDirectory, cache);
     } catch (error) {
+      const cachedFindings = buildFindingsFromCache(packages, cache);
+      const cachedKeys = new Set(cachedFindings.map((f) => `${f.relativePath}:${f.selector}`));
+      const fallbackFindings: StaticFindingDraft[] = [];
+      for (const coord of uncached) {
+        const advisories = matchOfflineAdvisories(coord);
+        if (advisories.length === 0) continue;
+        const selector = `${coord.ecosystem}:${coord.name}@${coord.version}`;
+        if (cachedKeys.has(`${coord.relativePath}:${selector}`)) continue;
+        const first = advisories[0]!;
+        const ids = advisories.map((item) => item.id).join('、');
+        fallbackFindings.push({
+          ruleId: 'SUPPLY_CHAIN_OSV_VULNERABILITY',
+          severity: advisories.some((item) => item.severity === 'high') ? 'high' : 'medium',
+          category: 'skill',
+          title: `扩展第三方依赖 ${coord.name}@${coord.version} 命中内置高危 CVE（${ids}）`,
+          explanation: `${first.summary}（OSV.dev 离线降级，使用内置离线高危 CVE 规则检出）`,
+          recommendation: `升级 ${coord.name} 至 ${first.fixedVersion} 或更高安全版本，并更新锁文件后复扫。`,
+          relativePath: coord.relativePath,
+          selector,
+          summary: `离线回退规则命中 ${ids}（建议升级至 >= ${first.fixedVersion}）。`,
+          fixability: 'manual',
+        });
+      }
       return {
         status: 'degraded',
         objectsDiscovered: packages.length,
-        objectsScanned: packages.length - uncached.length,
-        findings: buildFindingsFromCache(packages, cache),
-        reason: `OSV.dev 漏洞库查询未完成：${error instanceof Error ? error.message : '网络不可用'}`,
+        objectsScanned: packages.length,
+        findings: [...cachedFindings, ...fallbackFindings],
+        reason: `OSV.dev 漏洞库查询未完成，已自动回退内置离线高危 CVE 检查：${error instanceof Error ? error.message : '网络不可用'}`,
       };
     }
   }

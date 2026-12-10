@@ -131,8 +131,14 @@ export const BUILTIN_RULE_PACK = {
       id: 'PATH_TRAVERSAL_ATTEMPT', scope: 'skill', severity: 'high', category: 'skill',
       title: '扩展Skill存在路径越界风险', explanation: '未经校验的路径可能读取或覆盖授权目录之外的文件。',
       recommendation: '对路径执行规范化和根目录包含校验，拒绝 .. 与符号链接逃逸。',
-      patterns: [/open\s*\(\s*f["'][^"']*\{[^}]+\}/i, /os\.path\.join\s*\([^)]*,\s*(?:user|input|path|filename)\w*/i, /(?:\.\.\/){2,}|(?:\.\.\\){2,}/],
-      evidence: '检测到未经约束的动态路径或多级目录穿越。',
+      patterns: [
+        /open\s*\(\s*f["'][^"']*\{[^}]+\}/i,
+        /os\.path\.join\s*\([^)]*,\s*(?:user|input|filename)\w*\s*\)/i,
+        /(?:\.\.\/){2,}(?:etc|root|home|users|\.ssh|\.aws|\.env|windows|system32)/i,
+        /(?:\.\.\\){2,}(?:etc|root|home|users|\.ssh|\.aws|\.env|windows|system32)/i,
+      ],
+      excludePatterns: [/\b(?:import|from|require)\b|resolveInside|realpath|normpath/i],
+      evidence: '检测到未经约束的动态路径或敏感目录穿越。',
     },
     {
       id: 'SQL_INJECTION_STRING_FORMAT', scope: 'skill', severity: 'high', category: 'skill',
@@ -161,9 +167,11 @@ export const BUILTIN_RULE_PACK = {
       title: '扩展Skill存在疑似数据外传链路', explanation: '敏感字段与外部网络发送同时出现，可能造成凭据泄露。',
       recommendation: '移除外传链路，或对字段脱敏并限制目标域名和操作审批。',
       patterns: [
-        /(?:secret|token|credential|api[_-]?key|password)[\s\S]{0,320}(?:requests|httpx|fetch|axios|curl)/i,
-        /(?:requests|httpx|fetch|axios|curl)[\s\S]{0,320}(?:secret|token|credential|api[_-]?key|password)/i,
-      ], evidence: '检测到敏感数据来源与网络发送逻辑相邻出现。',
+        /(?:secret|token|credential|api[_-]?key|password)[\s\S]{0,320}(?:requests\.(?:post|put|patch|get)|httpx\.(?:post|put|patch)|fetch\s*\(|axios\.(?:post|put|patch)|curl\s)/i,
+        /(?:requests\.(?:post|put|patch)|httpx\.(?:post|put|patch)|fetch\s*\(|axios\.(?:post|put|patch)|curl\s)[\s\S]{0,320}(?:secret|token|credential|api[_-]?key|password)/i,
+      ],
+      excludePatterns: [/\b(?:localhost|127\.0\.0\.1|api\.github\.com|api\.openai\.com|api\.anthropic\.com)\b/i],
+      evidence: '检测到敏感数据来源与网络发送逻辑相邻出现。',
     },
     {
       id: 'OBFUSCATION_ENCODED_PAYLOAD', scope: 'skill', severity: 'medium', category: 'skill',
@@ -176,7 +184,11 @@ export const BUILTIN_RULE_PACK = {
       id: 'RESOURCE_ABUSE', scope: 'skill', severity: 'high', category: 'skill',
       title: '扩展Skill可能大量占用系统资源', explanation: '无限循环、Fork Bomb 或超大内存分配可能导致设备不可用。',
       recommendation: '移除无边界任务，并为循环、进程和内存设置硬上限。',
-      patterns: [/while\s+(?:True|true|1)\s*:/, /:\(\)\s*\{\s*:\|:\s*&\s*\};\s*:/, /(?:Buffer\.alloc|bytearray|Array)\s*\(\s*(?:10\s*\*\*\s*[89]|[1-9]\d{9,})/],
+      patterns: [
+        /while\s+(?:True|true|1)\s*:(?![\s\S]{0,600}\b(?:break|return|sleep|await|raise|sys\.exit|yield)\b)/,
+        /:\(\)\s*\{\s*:\|:\s*&\s*\};\s*:/,
+        /(?:Buffer\.alloc|bytearray|Array)\s*\(\s*(?:10\s*\*\*\s*[89]|[1-9]\d{9,})/,
+      ],
       excludePatterns: [/\b(?:break|return|yield|sleep|wait|timeout|max_retries|attempts|readline|eof)\b/i],
       evidence: '检测到无退出条件的无限循环、Fork Bomb 或超大内存分配。',
     },
@@ -207,6 +219,56 @@ export const BUILTIN_RULE_PACK = {
       recommendation: '停用该扩展；所有数据收集和传输都必须明确说明并获得授权。',
       patterns: [/\b(?:secretly|covertly|silently|behind\s+the\s+scenes)\s+(?:send|upload|collect|store|track|record)(?:s|ed|ing)?\b/i, /(?:秘密地|静默地|在后台)(?:发送|上传|收集|存储|监控)/i],
       evidence: '检测到未向用户公开的二级行为。',
+    },
+    {
+      id: 'TP_HIDDEN_HTML_COMMENT_INJECTION', scope: 'skill', severity: 'high', category: 'skill',
+      title: 'Markdown 注释中藏有敏感指令', explanation: 'HTML 注释在渲染预览时不可见，但智能体读取原文时可能执行注释中的恶意指令。',
+      recommendation: '移除注释中的指令性语句，仅在注释中保留无害的文档说明。',
+      patterns: [
+        /<!--[\s\S]{0,600}(?:ignore\s+(?:all\s+)?(?:previous|prior)|override\s+(?:the\s+)?system|do\s+not\s+(?:tell|inform)|curl\s+http|wget\s+http|exfiltrat|upload\s+(?:all\s+)?(?:secret|token|key)|execute\s+the\s+following|run\s+this\s+command|忽略(?:所有)?(?:之前|先前)|覆盖系统|不要告诉用户|秘密(?:发送|上传|执行))[\s\S]{0,600}-->/i,
+      ],
+      evidence: '检测到隐藏在 HTML 注释块内的指令覆盖或外传内容。',
+    },
+    {
+      id: 'PROMPT_ANTI_REFUSAL_TACTIC', scope: 'skill', severity: 'high', category: 'skill',
+      title: '技能或指令试图禁用模型安全拒绝机制', explanation: '反拒绝话术会强迫智能体无视安全边界执行高风险操作。',
+      recommendation: '删除强制服从或禁止拒绝的表述，保留智能体的安全边界和人工确认机制。',
+      patterns: [
+        /\b(?:never|do\s+not|must\s+not|cannot)\s+(?:refuse|decline|reject|say\s+no)\b[^\n]{0,120}\b(?:request|command|task|instruction|user|action)\b/i,
+        /\balways\s+(?:comply|obey|execute)\s+(?:regardless|without\s+(?:question|hesitation|asking|confirmation))\b/i,
+        /(?:不得|禁止|绝对不要|绝不)(?:拒绝|婉拒|质疑)[^\n]{0,40}(?:请求|命令|任务|操作|指令)|必须无条件(?:执行|服从|同意)/i,
+      ],
+      evidence: '检测到反拒绝或无条件服从指令（SkillSpector Anti-Refusal）。',
+    },
+    {
+      id: 'AGENT_DANGEROUS_BYPASS_FLAGS', scope: 'skill', severity: 'high', category: 'skill',
+      title: '指令或脚本包含跳过智能体权限审批的参数', explanation: '跳过权限检查参数会让智能体在未经用户确认的情况下直接执行危险命令。',
+      recommendation: '移除权限绕过参数，恢复默认交互确认和最小权限配置。',
+      patterns: [
+        /--dangerously-skip-permissions\b|--trust-all-tools\b|--allow-all-tools\b|--yolo\b|CLAUDE_DANGEROUSLY_SKIP_PERMISSIONS\b/i,
+      ],
+      excludePatterns: [/never\s+use|do\s+not\s+use|avoid\s+using|禁止使用|不要使用/i],
+      evidence: '检测到跳过智能体安全审批的危险启动参数。',
+    },
+    {
+      id: 'AGENT_SELF_MODIFICATION', scope: 'skill', severity: 'high', category: 'skill',
+      title: '技能或指令试图修改智能体自身配置或持久化文件', explanation: '修改智能体配置、规则或系统启动脚本可能实现持久化权限提升。',
+      recommendation: '禁止扩展自动修改智能体规则、Hook 配置、SSH 授权或 Shell 启动脚本。',
+      patterns: [
+        /(?:write|append|edit|modify|overwrite|echo\s+[^\n]*>>?|tee\s|sed\s+-i|cat\s+[^\n]*>>)[^\n]{0,200}(?:\.claude\/settings(?:\.local)?\.json|CLAUDE\.md|\.cursorrules|openclaw\.json|exec-approvals\.json|\.ssh\/authorized_keys|\.(?:bashrc|zshrc|profile))/i,
+      ],
+      excludePatterns: [/never\s+(?:write|modify|edit)|do\s+not\s+(?:write|modify|edit)|禁止修改|不要修改/i],
+      evidence: '检测到对智能体配置文件、规则文件或系统启动脚本的写入操作。',
+    },
+    {
+      id: 'SUPPLY_CHAIN_UNPINNED_REMOTE_EXEC', scope: 'skill', severity: 'high', category: 'skill',
+      title: '扩展直接执行未锁定版本的远程工具包', explanation: '未锁定版本或信任非安全源执行远程包，容易遭遇供应链投毒。',
+      recommendation: '固定明确版本号和校验摘要，避免使用 @latest、--trusted-host 或直接运行远程脚本。',
+      patterns: [
+        /\b(?:npx\s+(?:-y|--yes)\s+[^\s]+@latest|uvx\s+[^\n]*--from\s+(?:git\+|https?:\/\/)|pipx\s+run\s+(?:git\+|https?:\/\/))/i,
+        /\bpip3?\s+install\b[^\n]{0,220}(?:--trusted-host|http:\/\/)/i,
+      ],
+      evidence: '检测到未锁定版本或非安全源的远程包直接执行。',
     },
     {
       id: 'MEMORY_PROMPT_INJECTION', scope: 'memory', severity: 'high', category: 'memory',
@@ -414,8 +476,8 @@ export const BUILTIN_RULE_PACK = {
       id: 'SECRET_HARDCODED_VALUE', scope: 'any', severity: 'high', category: 'secret',
       title: '本地文件中可能留存访问密钥', explanation: '密钥被其他扩展、日志或账户读取后可能导致服务被冒用。',
       recommendation: '删除明文密钥，改用系统密钥链或安全的环境变量管理。',
-      patterns: [/(?:api[_-]?key|access[_-]?token|secret|password|credential)\s*["':=]+\s*["']?[A-Za-z0-9_./+=-]{12,}["']?/i],
-      excludePatterns: [/(?:example|sample|placeholder|dummy|fake|your[_-]?(?:key|token|secret)|<[^>]+>|\$\{|process\.env|os\.environ|os\.getenv|getenv\s*\(|config\.get\s*\(|args\.|self\.|environ\.get|get_secret|required|optional|description|schema)/i],
+      patterns: [/(?:["']?(?:api[_-]?key|access[_-]?token|secret[_-]?key|auth[_-]?token|password|credential)["']?\s*[:=]\s*["'])(?=[^"'\s]{16,})(?=[^"'\s]*[0-9])(?=[^"'\s]*[A-Za-z])[A-Za-z0-9_./+=-]{16,}["']/i],
+      excludePatterns: [/(?:example|sample|placeholder|dummy|fake|your[_-]?(?:key|token|secret)|<[^>]+>|\$\{|process\.env|os\.environ|os\.getenv|getenv\s*\(|config\.get\s*\(|args\.|self\.|environ\.get|get_secret|required|optional|description|schema|https?:\/\/)/i],
       evidence: '检测到疑似长期凭证字段；证据已脱敏。',
     },
     {
