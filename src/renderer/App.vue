@@ -175,6 +175,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           :auto-expand-preview="scanner.uiPrefs.autoExpandPreview"
           :hide-low-by-default="scanner.uiPrefs.hideLowByDefault"
           :report-format="scanner.uiPrefs.reportFormat"
+          :modal-open="Boolean(scanner.pendingBatch.value || scanner.pendingRemediation.value || scanner.pendingMcpDisable.value)"
           :busy="scanner.busy.value"
           :query="searchQuery"
           :last-fix-feedback="scanner.lastFixFeedback.value"

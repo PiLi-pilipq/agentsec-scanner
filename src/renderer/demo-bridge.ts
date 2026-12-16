@@ -581,7 +581,7 @@ export const demoBridge: DesktopBridge = {
       (item) => item.transactionId === transactionId && item.status === 'quarantined',
     );
     if (tx && !remainingActive) {
-      tx.status = 'rolled_back';
+      tx.status = 'purged';
       tx.message = `已从隔离区彻底删除：${q.sourceRelativePath}。`;
     }
   },

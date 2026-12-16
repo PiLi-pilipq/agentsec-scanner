@@ -49,6 +49,7 @@ const formatTime = (value: string): string =>
 const statusLabel: Record<RemediationTransaction['status'], string> = {
   applied: '已应用',
   rolled_back: '已回滚',
+  purged: '已彻底清理',
   failed: '失败',
 };
 
@@ -329,7 +330,7 @@ const handlePurgeClick = (item: QuarantineItem): void => {
           <span>{{ item.changedCount }} 项</span>
           <span class="transaction-state" :class="item.status">{{ statusLabel[item.status] }}</span>
           <button v-if="item.status === 'applied'" class="row-action" type="button" :disabled="busy" @click="emit('rollback', item.id)">
-            <CornerUpLeft :size="16" />{{ item.actionKind === 'quarantine' ? '从隔离区还原' : '恢复原配置' }}
+            <CornerUpLeft :size="16" />{{ item.actionKind === 'quarantine' ? '从隔离区还原' : item.actionKind === 'mixed' ? '撤销本批修复' : '恢复原配置' }}
           </button>
           <span v-else>—</span>
         </article>

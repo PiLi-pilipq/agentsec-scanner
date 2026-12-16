@@ -308,6 +308,7 @@ export function useScanner() {
     view.value = 'discovery';
     try {
       const discovered = await bridge.discoverTargets();
+      void bridge.listQuarantine().then((items) => { quarantineItems.value = items; }).catch(() => undefined);
       await completeVisualFeedback();
       // WorkerStateStore is the single source of truth for merging valid manual targets
       // and pruning deleted directories; do not re-inject stale session targets here.
@@ -797,6 +798,8 @@ export function useScanner() {
         canUndo: transaction.status === 'applied',
       };
       showNotice('');
+      void bridge.listQuarantine().then((items) => { quarantineItems.value = items; }).catch(() => undefined);
+      void bridge.listHistory().then((items) => { history.value = items; }).catch(() => undefined);
     } else {
       showNotice(`${transaction.message}${resolvedCount > 0 ? ` 复扫已确认解决 ${resolvedCount} 项风险。` : ''}`);
     }
@@ -1217,6 +1220,7 @@ export function useScanner() {
       mediaQuery.addEventListener?.('change', handleSystemThemeChange);
     }
     applyThemeToDom(theme.value);
+    void bridge.listQuarantine().then((items) => { quarantineItems.value = items; }).catch(() => undefined);
     if (uiPrefs.autoDiscoverOnLaunch && !discoveryCompleted.value && !busy.value) {
       void discoverAgents();
     }

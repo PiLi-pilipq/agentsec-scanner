@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import type {
@@ -17,6 +17,7 @@ import type {
   Severity,
 } from '../shared/contracts';
 import type { InternalTarget } from './discovery';
+import { parseJsoncDocument } from './jsonc-patch';
 import {
   moveToQuarantine,
   resolveFileQuarantineTarget,
@@ -31,6 +32,7 @@ import {
   locateMcpServerObject,
   RECIPE_METADATA,
 } from './remediation-recipes';
+import { resolveContainedTargetFile } from './target-paths';
 
 interface ChmodChangeRecord {
   kind?: 'chmod';
@@ -67,27 +69,11 @@ interface StoredTransaction extends RemediationTransaction {
   changes: ChangeRecord[];
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
 const digestBuffer = (buf: Buffer): string =>
   createHash('sha256').update(buf).digest('hex');
 
 const digestFile = async (filePath: string): Promise<string> =>
   digestBuffer(await readFile(filePath));
-
-const resolveInside = async (rootPath: string, relativePath: string): Promise<string> => {
-  const resolved = path.resolve(rootPath, relativePath);
-  const normalizedRoot = `${path.resolve(rootPath)}${path.sep}`;
-  if (!`${resolved}${path.sep}`.startsWith(normalizedRoot)) {
-    throw new Error('修复目标超出智能体目录，已拒绝操作。');
-  }
-  const [canonicalRoot, canonicalTarget] = await Promise.all([realpath(rootPath), realpath(resolved)]);
-  if (!`${canonicalTarget}${path.sep}`.startsWith(`${canonicalRoot}${path.sep}`)) {
-    throw new Error('修复目标通过符号链接超出智能体目录，已拒绝操作。');
-  }
-  return canonicalTarget;
-};
 
 export const extractMcpServerName = extractMcpServerNameFromSelector;
 
@@ -95,7 +81,11 @@ const isKnownRecipeId = (value: string | undefined): value is RemediationRecipeI
   Boolean(value && value in RECIPE_METADATA);
 
 const summarizeMcpEndpoint = (server: Record<string, unknown>): string => {
-  const command = typeof server.command === 'string' ? server.command.trim() : '';
+  const command = typeof server.command === 'string'
+    ? server.command.trim()
+    : Array.isArray(server.command)
+      ? server.command.map(String).join(' ').trim()
+      : '';
   const args = Array.isArray(server.args)
     ? server.args.map((item) => String(item)).filter(Boolean).slice(0, 3)
     : [];
@@ -114,9 +104,43 @@ const summarizeMcpEndpoint = (server: Record<string, unknown>): string => {
   return '（未声明启动命令或远端地址）';
 };
 
+const summarizeTomlMcpEndpoint = (rawText: string, serverName: string): string => {
+  const escaped = serverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const sectionRe = new RegExp(`^\\s*\\[\\s*(?:mcp_servers|mcpServers|context_servers)\\.(?:"${escaped}"|'${escaped}'|${escaped})\\s*\\]`);
+  const lines = rawText.split(/\r?\n/);
+  let inSection = false;
+  let command = '';
+  let url = '';
+  for (const line of lines) {
+    if (/^\s*\[/.test(line)) {
+      if (sectionRe.test(line)) {
+        inSection = true;
+        continue;
+      }
+      if (inSection) break;
+    }
+    if (!inSection) continue;
+    const cmdMatch = /^\s*command\s*=\s*(['"])([^'"]+)\1/.exec(line);
+    if (cmdMatch?.[2]) command = cmdMatch[2];
+    const urlMatch = /^\s*(?:url|http_url|server_url)\s*=\s*(['"])([^'"]+)\1/.exec(line);
+    if (urlMatch?.[2]) url = urlMatch[2];
+  }
+  if (command) return command.slice(0, 180);
+  if (url) {
+    try {
+      const parsed = new URL(url);
+      return `${parsed.protocol}//${parsed.host}${parsed.pathname}`.slice(0, 180);
+    } catch {
+      return url.slice(0, 180);
+    }
+  }
+  return '（TOML MCP 服务定义）';
+};
+
 const FILE_PATCH_RECIPES = new Set<RemediationRecipeId>([
   'strip-unicode-poisoning',
   'add-mcp-timeout',
+  'redact-mcp-secrets',
   'disable-mcp-server',
   'harden-json-config',
   'harden-toml-config',
@@ -208,24 +232,31 @@ export class RemediationStore {
     if (!serverName) {
       throw new Error('无法从告警证据中定位具体的 MCP 服务名称。');
     }
-    if (!finding.evidence.relativePath.toLowerCase().endsWith('.json')) {
-      throw new Error('当前仅支持修改标准 JSON 格式的 MCP 配置文件。');
+    const lowerRel = finding.evidence.relativePath.toLowerCase();
+    const isToml = lowerRel.endsWith('.toml');
+    const isJsonLike = lowerRel.endsWith('.json') || lowerRel.endsWith('.jsonc');
+    if (!isJsonLike && !isToml) {
+      throw new Error('当前仅支持修改 JSON / JSONC 或 TOML 格式的 MCP 配置文件。');
     }
 
-    const filePath = await resolveInside(target.rootPath, finding.evidence.relativePath);
+    const filePath = await resolveContainedTargetFile(target, finding.evidence.relativePath, { rejectSymlinkLeaf: true });
     const rawText = await readFile(filePath, 'utf8');
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      throw new Error('该配置文件包含非标准 JSON 语法（如注释或尾逗号），为避免破坏原格式已拒绝自动修改。');
-    }
-    if (!isRecord(parsed)) {
-      throw new Error('MCP 配置文件根节点不是有效 JSON 对象。');
-    }
-    const serverObj = locateMcpServerObject(parsed, serverName);
-    if (!serverObj) {
-      throw new Error(`未在配置文件中找到名为“${serverName}”的 MCP 服务定义。`);
+    let commandOrUrl = '（未声明启动命令或远端地址）';
+
+    if (isToml) {
+      // Validate that computeFilePatch can locate the TOML MCP section cleanly.
+      computeFilePatch('disable-mcp-server', rawText, {
+        relativePath: finding.evidence.relativePath,
+        serverName,
+      });
+      commandOrUrl = summarizeTomlMcpEndpoint(rawText, serverName);
+    } else {
+      const doc = parseJsoncDocument(rawText);
+      const serverObj = locateMcpServerObject(doc.data, serverName);
+      if (!serverObj) {
+        throw new Error(`未在配置文件中找到名为“${serverName}”的 MCP 服务定义。`);
+      }
+      commandOrUrl = summarizeMcpEndpoint(serverObj);
     }
 
     const relatedFindings = scan.findings.filter(
@@ -234,7 +265,6 @@ export class RemediationStore {
         && extractMcpServerName(item.evidence.selector) === serverName,
     );
     const impactedRules = [...new Set(relatedFindings.map((item) => item.ruleId))];
-    const commandOrUrl = summarizeMcpEndpoint(serverObj);
 
     const plan: RemediationPlan = {
       id: `plan_${randomUUID()}`,
@@ -253,7 +283,7 @@ export class RemediationStore {
         },
       ],
     };
-    this.plans.set(plan.id, plan);
+    this.rememberPlan(plan);
 
     return {
       planId: plan.id,
@@ -265,7 +295,7 @@ export class RemediationStore {
       commandOrUrl,
       impactedFindingCount: relatedFindings.length,
       impactedRules,
-      summary: `将在 ${finding.evidence.relativePath} 中为 MCP 服务“${serverName}”写入 disabled: true（保留原配置备份，可随时一键恢复）。停用后该 MCP 提供的工具将暂停加载，预计可消除 ${relatedFindings.length} 条关联风险。`,
+      summary: `将在 ${finding.evidence.relativePath} 中停用 MCP 服务“${serverName}”（保留原配置备份，可随时一键恢复）。停用后该 MCP 提供的工具将暂停加载，预计可消除 ${relatedFindings.length} 条关联风险。`,
     };
   }
 
@@ -285,7 +315,7 @@ export class RemediationStore {
     const serverName = extractMcpServerNameFromSelector(finding.evidence.selector);
 
     if (recipeId === 'tighten-file-permissions') {
-      await resolveInside(target.rootPath, finding.evidence.relativePath);
+      await resolveContainedTargetFile(target, finding.evidence.relativePath, { rejectSymlinkLeaf: true });
       const plan = this.registerSingleItemPlan(scan, target, {
         findingId: finding.id,
         title: `${meta.actionLabel}：${finding.evidence.relativePath}`,
@@ -313,8 +343,8 @@ export class RemediationStore {
 
     if (recipeId === 'quarantine-skill' || recipeId === 'quarantine-file') {
       const resolved = recipeId === 'quarantine-skill'
-        ? await resolveSkillQuarantineDir(target.rootPath, finding.evidence.relativePath)
-        : await resolveFileQuarantineTarget(target.rootPath, finding.evidence.relativePath);
+        ? await resolveSkillQuarantineDir(target, finding.evidence.relativePath)
+        : await resolveFileQuarantineTarget(target, finding.evidence.relativePath);
 
       const related = collectRelatedFindingsForPreview(scan.findings, finding, recipeId, resolved.sourceRelativePath);
       const impactedRules = [...new Set(related.map((item) => item.ruleId))];
@@ -354,7 +384,7 @@ export class RemediationStore {
     }
 
     if (FILE_PATCH_RECIPES.has(recipeId)) {
-      const filePath = await resolveInside(target.rootPath, finding.evidence.relativePath);
+      const filePath = await resolveContainedTargetFile(target, finding.evidence.relativePath, { rejectSymlinkLeaf: true });
       const rawText = await readFile(filePath, 'utf8');
       const patch = computeFilePatch(recipeId, rawText, {
         relativePath: finding.evidence.relativePath,
@@ -374,7 +404,9 @@ export class RemediationStore {
         ? `停用 MCP 服务：${serverName}`
         : recipeId === 'add-mcp-timeout' && serverName
           ? `为 ${serverName} 补全超时保护`
-          : meta.actionLabel;
+          : recipeId === 'redact-mcp-secrets' && serverName
+            ? `替换 ${serverName} 明文凭据为环境变量`
+            : meta.actionLabel;
 
       const plan = this.registerSingleItemPlan(scan, target, {
         findingId: finding.id,
@@ -388,14 +420,18 @@ export class RemediationStore {
 
       const warnings = [...patch.warnings];
       if (recipeId === 'disable-mcp-server' && serverName) {
-        try {
-          const parsed = JSON.parse(rawText) as Record<string, unknown>;
-          const serverObj = locateMcpServerObject(parsed, serverName);
-          if (serverObj) {
-            warnings.push(`待停用启动命令 / 地址：${summarizeMcpEndpoint(serverObj)}`);
+        if (finding.evidence.relativePath.toLowerCase().endsWith('.toml')) {
+          warnings.push(`待停用启动命令 / 地址：${summarizeTomlMcpEndpoint(rawText, serverName)}`);
+        } else {
+          try {
+            const doc = parseJsoncDocument(rawText);
+            const serverObj = locateMcpServerObject(doc.data, serverName);
+            if (serverObj) {
+              warnings.push(`待停用启动命令 / 地址：${summarizeMcpEndpoint(serverObj)}`);
+            }
+          } catch {
+            // Already validated in computeFilePatch.
           }
-        } catch {
-          // Already validated in computeFilePatch.
         }
       }
 
@@ -437,11 +473,11 @@ export class RemediationStore {
       let dedupeKey: string;
       if (recipeId === 'strip-unicode-poisoning' || recipeId === 'tighten-file-permissions' || recipeId === 'quarantine-file') {
         dedupeKey = `${recipeId}:${finding.evidence.relativePath}`;
-      } else if (recipeId === 'disable-mcp-server') {
+      } else if (recipeId === 'disable-mcp-server' || recipeId === 'redact-mcp-secrets') {
         dedupeKey = `${recipeId}:${finding.evidence.relativePath}:${serverName ?? finding.id}`;
       } else if (recipeId === 'quarantine-skill') {
         try {
-          const resolved = await resolveSkillQuarantineDir(target.rootPath, finding.evidence.relativePath);
+          const resolved = await resolveSkillQuarantineDir(target, finding.evidence.relativePath);
           dedupeKey = `${recipeId}:${resolved.sourceRelativePath}`;
         } catch {
           continue;
@@ -515,7 +551,7 @@ export class RemediationStore {
     for (const finding of selectedFindings) {
       const recipeId = finding.recipeId as RemediationRecipeId;
       if (recipeId === 'quarantine-skill') {
-        const resolved = await resolveSkillQuarantineDir(target.rootPath, finding.evidence.relativePath);
+        const resolved = await resolveSkillQuarantineDir(target, finding.evidence.relativePath);
         const key = `quarantine-skill:${resolved.sourceRelativePath}`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
@@ -529,7 +565,7 @@ export class RemediationStore {
           ...(finding.evidence.selector ? { selector: finding.evidence.selector } : {}),
         });
       } else if (recipeId === 'quarantine-file') {
-        const resolved = await resolveFileQuarantineTarget(target.rootPath, finding.evidence.relativePath);
+        const resolved = await resolveFileQuarantineTarget(target, finding.evidence.relativePath);
         const key = `quarantine-file:${resolved.sourceRelativePath}`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
@@ -556,7 +592,7 @@ export class RemediationStore {
       const serverName = extractMcpServerNameFromSelector(finding.evidence.selector);
       const key = recipeId === 'strip-unicode-poisoning' || recipeId === 'tighten-file-permissions'
         ? `${recipeId}:${finding.evidence.relativePath}`
-        : recipeId === 'disable-mcp-server'
+        : recipeId === 'disable-mcp-server' || recipeId === 'redact-mcp-secrets'
           ? `${recipeId}:${finding.evidence.relativePath}:${serverName ?? finding.id}`
           : `${recipeId}:${finding.evidence.relativePath}:${finding.ruleId}:${finding.evidence.selector ?? ''}`;
       if (seenKeys.has(key)) continue;
@@ -617,7 +653,7 @@ export class RemediationStore {
         const recipeId = item.recipeId;
 
         if (recipeId === 'tighten-file-permissions') {
-          const filePath = await resolveInside(target.rootPath, item.relativePath);
+          const filePath = await resolveContainedTargetFile(target, item.relativePath, { rejectSymlinkLeaf: true });
           const stats = await lstat(filePath);
           changes.push({
             kind: 'chmod',
@@ -633,8 +669,8 @@ export class RemediationStore {
 
         if (recipeId === 'quarantine-skill' || recipeId === 'quarantine-file') {
           const resolved = recipeId === 'quarantine-skill'
-            ? await resolveSkillQuarantineDir(target.rootPath, item.relativePath)
-            : await resolveFileQuarantineTarget(target.rootPath, item.relativePath);
+            ? await resolveSkillQuarantineDir(target, item.relativePath)
+            : await resolveFileQuarantineTarget(target, item.relativePath);
           const quarantineEntryDir = path.join(this.dataDirectory, 'quarantine', `${transaction.id}-${idx}`);
           const moved = await moveToQuarantine(
             resolved.sourceAbs,
@@ -662,7 +698,7 @@ export class RemediationStore {
         }
 
         if (FILE_PATCH_RECIPES.has(recipeId)) {
-          const filePath = await resolveInside(target.rootPath, item.relativePath);
+          const filePath = await resolveContainedTargetFile(target, item.relativePath, { rejectSymlinkLeaf: true });
           const originalBytes = await readFile(filePath);
           const originalText = originalBytes.toString('utf8');
           const serverName = item.serverName ?? extractMcpServerName(item.selector);
@@ -690,7 +726,7 @@ export class RemediationStore {
             await writeFile(backupPath, originalBytes, { mode: 0o600 });
             await writeFile(filePath, updatedBytes);
 
-            const label = recipeId === 'disable-mcp-server' && serverName
+            const label = (recipeId === 'disable-mcp-server' || recipeId === 'redact-mcp-secrets') && serverName
               ? `MCP 服务 ${serverName}`
               : item.relativePath;
             const record: FileBackupChangeRecord = {
@@ -710,6 +746,8 @@ export class RemediationStore {
             summaryLabels.push(`已停用 MCP 服务：${serverName}`);
           } else if (recipeId === 'add-mcp-timeout' && serverName) {
             summaryLabels.push(`已为 MCP 服务 ${serverName} 补全超时`);
+          } else if (recipeId === 'redact-mcp-secrets' && serverName) {
+            summaryLabels.push(`已将 MCP 服务 ${serverName} 明文凭据替换为环境变量引用`);
           } else if (recipeId === 'strip-unicode-poisoning') {
             summaryLabels.push(`已清除 ${item.relativePath} 隐写字符`);
           } else if (recipeId === 'remove-dangerous-hook') {
@@ -730,21 +768,21 @@ export class RemediationStore {
       for (const change of [...changes].reverse()) {
         if (change.kind === 'file-backup') {
           await Promise.all([
-            resolveInside(target.rootPath, change.relativePath),
+            resolveContainedTargetFile(target, change.relativePath, { rejectSymlinkLeaf: true }),
             readFile(change.backupPath),
           ])
             .then(([filePath, originalBytes]) => writeFile(filePath, originalBytes))
             .catch(() => undefined);
         } else if (change.kind === 'quarantine') {
           await restoreFromQuarantine(
-            target.rootPath,
+            target,
             change.relativePath,
             change.quarantinePath,
             change.manifestHash,
             change.quarantineKind,
           ).catch(() => undefined);
         } else {
-          await resolveInside(target.rootPath, change.relativePath)
+          await resolveContainedTargetFile(target, change.relativePath, { rejectSymlinkLeaf: true })
             .then((filePath) => chmod(filePath, change.previousMode))
             .catch(() => undefined);
         }
@@ -773,7 +811,7 @@ export class RemediationStore {
 
     for (const change of activeChanges) {
       if (change.kind === 'quarantine') continue;
-      const filePath = await resolveInside(target.rootPath, change.relativePath);
+      const filePath = await resolveContainedTargetFile(target, change.relativePath, { rejectSymlinkLeaf: true });
       const expectedHash = change.kind === 'file-backup' ? change.afterHash : change.contentHash;
       if (await digestFile(filePath) !== expectedHash) {
         throw new Error('目标文件在修复后已发生变化，为避免覆盖新内容，已停止回滚。');
@@ -786,27 +824,30 @@ export class RemediationStore {
     for (const change of [...activeChanges].reverse()) {
       if (change.kind === 'quarantine') {
         await restoreFromQuarantine(
-          target.rootPath,
+          target,
           change.relativePath,
           change.quarantinePath,
           change.manifestHash,
           change.quarantineKind,
         );
+        change.restored = true;
         restoredQuarantine = true;
         restoredLabels.push(change.relativePath);
       } else if (change.kind === 'file-backup') {
-        const filePath = await resolveInside(target.rootPath, change.relativePath);
+        const filePath = await resolveContainedTargetFile(target, change.relativePath, { rejectSymlinkLeaf: true });
         const backupBytes = await readFile(change.backupPath);
         await writeFile(filePath, backupBytes);
         restoredLabels.push(change.label || change.serverName || change.relativePath);
       } else {
-        const filePath = await resolveInside(target.rootPath, change.relativePath);
+        const filePath = await resolveContainedTargetFile(target, change.relativePath, { rejectSymlinkLeaf: true });
         await chmod(filePath, change.previousMode);
       }
     }
 
     original.status = 'rolled_back';
-    if (restoredQuarantine) {
+    if (restoredQuarantine && restoredLabels.length > 0 && original.actionKind === 'mixed') {
+      original.message = `已撤销本批修复并还原隔离文件：${restoredLabels.join('、')}。`;
+    } else if (restoredQuarantine) {
       original.message = `已从隔离区还原：${restoredLabels.join('、')}。`;
     } else if (restoredLabels.length > 0) {
       original.message = `已恢复原配置 / 文件内容：${restoredLabels.join('、')}。`;
@@ -833,7 +874,9 @@ export class RemediationStore {
           ? 'purged'
           : (change.restored || tx.status === 'rolled_back')
             ? 'restored'
-            : 'quarantined';
+            : tx.status === 'purged'
+              ? 'purged'
+              : 'quarantined';
         items.push({
           transactionId: tx.id,
           targetId: tx.targetId,
@@ -901,7 +944,7 @@ export class RemediationStore {
     const restoredPaths: string[] = [];
     for (const change of [...quarantineChanges].reverse()) {
       await restoreFromQuarantine(
-        target.rootPath,
+        target,
         change.relativePath,
         change.quarantinePath,
         change.manifestHash,
@@ -957,7 +1000,10 @@ export class RemediationStore {
       (change) => change.kind !== 'quarantine' || (!change.purged && !change.restored),
     );
     if (!hasRemainingActive) {
-      original.status = 'rolled_back';
+      const allPurged = original.changes.every(
+        (change) => change.kind === 'quarantine' && Boolean(change.purged),
+      );
+      original.status = allPurged ? 'purged' : 'rolled_back';
     }
     original.message = `已从隔离区彻底删除：${purgedPaths.join('、')}。`;
     await this.persist();
@@ -979,9 +1025,15 @@ export class RemediationStore {
   }
 
   private inferPlanActionKind(plan: RemediationPlan): RemediationActionKind | undefined {
-    const first = plan.items[0];
-    if (!first || !isKnownRecipeId(first.recipeId)) return undefined;
-    return RECIPE_METADATA[first.recipeId].actionKind;
+    const kinds = new Set<RemediationActionKind>();
+    for (const item of plan.items) {
+      if (isKnownRecipeId(item.recipeId)) {
+        kinds.add(RECIPE_METADATA[item.recipeId].actionKind);
+      }
+    }
+    if (kinds.size === 0) return undefined;
+    if (kinds.size > 1) return 'mixed';
+    return [...kinds][0];
   }
 
   private publicTransaction(item: StoredTransaction): RemediationTransaction {

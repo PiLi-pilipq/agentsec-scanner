@@ -1070,7 +1070,8 @@ button:disabled { cursor: wait; opacity: .55; }
 .history-message b { overflow: hidden; color: var(--text-strong); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .history-message small { color: var(--subtle); font: 500 11px/1.25 var(--font-sans); font-variant-numeric: tabular-nums; }
 .transaction-state { width: fit-content; padding: 3px 8px; color: var(--success); background: var(--success-bg); border-radius: 6px; font-size: 10.5px; font-weight: 620; }
-.transaction-state.rolled_back { color: var(--muted); background: var(--card-elevated); }
+.transaction-state.rolled_back,
+.transaction-state.purged { color: var(--muted); background: var(--card-elevated); }
 .transaction-state.failed { color: var(--danger); background: var(--danger-bg); }
 .result-symbol { display: grid; place-items: center; width: 42px; height: 42px; color: #ffffff; background: var(--danger); border-radius: 10px; }
 .result-symbol.clean { color: var(--success); background: var(--success-bg); }
