@@ -18,12 +18,33 @@ const searchEnabled = computed(() =>
   || (scanner.view.value === 'results' && Boolean(scanner.scanResult.value)),
 );
 const searchPlaceholder = computed(() => scanner.view.value === 'results'
-  ? '搜索风险标题、规则 ID、OWASP 标签或路径…'
+  ? '搜索风险标题、规则编号、OWASP 标准或文件路径…'
   : scanner.view.value === 'history'
-    ? '搜索隔离样本、信任指纹或修复记录…'
+    ? '搜索隔离文件、信任记录或回滚历史…'
     : scanner.view.value === 'discovery'
-      ? '筛选本机智能体名称或类型…'
-      : '扫描完成后可搜索检测产物');
+      ? '搜索已发现的 AI 应用名称或类型…'
+      : '扫描完成后可搜索安全报告');
+
+const enabledOptionCount = computed(() =>
+  [
+    scanner.scanOptions.enableOsvSupplyChain,
+    scanner.scanOptions.enableOllamaReview,
+    scanner.scanOptions.includeSessionContext,
+    scanner.scanOptions.probeLiveMcpState,
+    scanner.scanOptions.includeInstalledExtensions,
+  ].filter(Boolean).length,
+);
+const scannedCount = computed(() =>
+  scanner.targets.value.filter((t) => Boolean(scanner.resultsByTarget[t.id])).length,
+);
+const activeQuarantineCount = computed(() =>
+  scanner.quarantineItems.value.filter((item) => item.status === 'quarantined').length,
+);
+
+const openGlobalScanConfig = (): void => {
+  if (scanner.view.value !== 'discovery') scanner.showDiscovery();
+  scanner.openScanConfig();
+};
 
 watch(scanner.view, () => { searchQuery.value = ''; });
 
@@ -46,8 +67,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
       :search-enabled="searchEnabled"
       :search-placeholder="searchPlaceholder"
       :theme="scanner.theme.value"
+      :enabled-option-count="enabledOptionCount"
       @home="scanner.showDiscovery"
       @toggle-theme="scanner.toggleTheme"
+      @open-config="openGlobalScanConfig"
     />
     <StatusRail
       :targets="scanner.targets.value"
@@ -55,6 +78,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
       :suppressed-ids="scanner.suppressedIds.value"
       :selected-target-id="scanner.selectedTargetId.value"
       :active-view="scanner.view.value"
+      :quarantine-count="activeQuarantineCount"
       @select="(id) => scanner.showSecurity(id)"
       @discover="scanner.showDiscovery"
       @security="() => scanner.showSecurity()"
@@ -90,6 +114,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           :query="searchQuery"
           @scan="scanner.discoverAgents"
           @scan-all="scanner.scanAllTargets"
+          @scan-unscanned="scanner.scanUnscannedTargets"
           @choose="scanner.chooseTarget"
           @open-config="scanner.openScanConfig"
           @close-config="scanner.closeScanConfig"
@@ -135,10 +160,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
         >
           <div class="empty-results-card">
             <span class="empty-results-icon"><ShieldCheck :size="28" /></span>
-            <h1>暂无待处置的扫描产物</h1>
-            <p>本页仅展示已扫描智能体的风险清单与可逆修复方案。请先前往「扫描智能体」选择目标完成体检。</p>
+            <h1>暂无安全报告</h1>
+            <p>请先前往「智能体扫描」选择目标执行扫描，完成后可在此查看风险详情并一键修复。</p>
             <button type="button" class="primary-action glow-btn" @click="scanner.showDiscovery">
-              <ScanSearch :size="16" />前往扫描智能体
+              <ScanSearch :size="16" />前往智能体扫描
             </button>
           </div>
         </section>
@@ -187,18 +212,18 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           <div class="impact-callout">
             <Info :size="16" />
             <div>
-              <b>对日常使用的影响</b>
+              <b>可能带来的影响</b>
               <span>{{ scanner.pendingRemediation.value.userImpact }}</span>
             </div>
           </div>
 
           <dl class="inspector-meta-grid">
-            <dt>作用目标</dt><dd>{{ scanner.pendingRemediation.value.relativePath }}</dd>
-            <dt>预计消除风险</dt><dd>{{ scanner.pendingRemediation.value.impactedFindingCount }} 项（{{ scanner.pendingRemediation.value.impactedRules.join(', ') }}）</dd>
-            <dt>可逆保障</dt>
+            <dt>涉及文件</dt><dd>{{ scanner.pendingRemediation.value.relativePath }}</dd>
+            <dt>预计解决风险</dt><dd>{{ scanner.pendingRemediation.value.impactedFindingCount }} 项（{{ scanner.pendingRemediation.value.impactedRules.join(', ') }}）</dd>
+            <dt>安全保障</dt>
             <dd class="reversible-dd">
               <ShieldCheck :size="14" />
-              {{ scanner.pendingRemediation.value.actionKind === 'quarantine' ? '移入本机隔离区（不永久删除），可随时在“隔离与修复”一键还原' : '修改前自动保存完整备份，可随时在“隔离与修复”一键回滚' }}
+              {{ scanner.pendingRemediation.value.actionKind === 'quarantine' ? '将移入本地隔离区（不会永久删除），随时可在「隔离与恢复」中还原' : '修改前自动创建备份，随时可在「隔离与恢复」中一键撤销' }}
             </dd>
           </dl>
 
@@ -240,7 +265,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           <div class="modal-actions">
             <button type="button" class="secondary-action" :disabled="scanner.busy.value" @click="scanner.cancelRemediation">取消</button>
             <button type="button" class="primary-action" :disabled="scanner.busy.value" @click="scanner.confirmRemediation">
-              {{ scanner.busy.value ? '正在应用并复扫…' : '确认应用并自动复扫' }}
+              {{ scanner.busy.value ? '正在修复并复检…' : '确认修复并复检' }}
             </button>
           </div>
         </div>
@@ -261,12 +286,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           <div class="modal-actions">
             <button type="button" class="secondary-action" :disabled="scanner.busy.value" @click="scanner.cancelMcpDisable">取消</button>
             <button type="button" class="primary-action" :disabled="scanner.busy.value" @click="scanner.confirmMcpDisable">
-              {{ scanner.busy.value ? '正在停用并复扫…' : '确认停用并自动复扫' }}
+              {{ scanner.busy.value ? '正在停用并复检…' : '确认停用并复检' }}
             </button>
           </div>
         </div>
       </div>
     </main>
-    <BottomStatusBar :busy="scanner.busy.value" />
+    <BottomStatusBar
+      :busy="scanner.busy.value"
+      :target-count="scanner.targets.value.length"
+      :scanned-count="scannedCount"
+      :enabled-option-count="enabledOptionCount"
+    />
   </div>
 </template>

@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { Finding, ScanCategory, Severity } from '../shared/contracts';
+import { isAstEngineReady, isMinifiedOrBundledCode, maskNonExecutableText } from './ast-engine';
 
 export interface StaticFindingDraft {
   ruleId: string;
@@ -47,7 +48,10 @@ const HOMOGLYPH_MIXED_TOKEN_RE = /\b(?:[A-Za-z]{2,}[\u0400-\u04FF][A-Za-z0-9_\u0
 const NETWORK_CALL_RE = /\b(?:fetch\s*\(|axios\.(?:get|post|put|delete|patch|request)\s*\(|requests\.(?:get|post|put|delete|patch|request)\s*\(|httpx\.(?:get|post|put|delete|patch|request|AsyncClient|Client)\b|urllib\.request\.(?:urlopen|Request)\s*\(|Invoke-RestMethod\b|Invoke-WebRequest\b|curl\s+https?:\/\/|wget\s+https?:\/\/)/i;
 const EXEC_CALL_RE = /\b(?:child_process\.(?:exec|execSync|spawn|spawnSync|fork)\s*\(|subprocess\.(?:run|Popen|call|check_output)\s*\(|os\.system\s*\(|Invoke-Expression\b)/i;
 const CREDENTIAL_READ_RE = /(?:\.aws\/credentials|\.ssh\/id_(?:rsa|ed25519)|\.codex\/auth\.json|\.claude\.json|(?:open|read|readFile|readFileSync|Path)\s*\([^)\n]*\.env\b|\/etc\/(?:passwd|shadow|sudoers)|\bsecurity\s+find-(?:generic|internet)-password\b|\bkeyring\.get_password\b|\bCryptUnprotectData\b|\bProtectedData\.Unprotect\b)/i;
-const SKILL_WILDCARD_TOOL_RE = /^(?:\*|all|bash|bash\(\s*\*\s*\)|shell|exec|terminal)$/i;
+const SKILL_HIGH_WILDCARD_TOOL_RE = /^(?:\*|all|(?:bash|shell|exec|terminal|write|edit)\(\s*\*\s*\))$/i;
+const SKILL_BROAD_SHELL_TOOL_RE = /^(?:bash|shell|exec|terminal)$/i;
+const HOST_RUNTIME_WASM_RE = /(?:^|\/)(?:tree-sitter(?:-[a-z0-9_.-]+)?|onig|tiktoken|yoga|esbuild|swc|sql-wasm|pyodide|quickjs|word_sdk[^/]*)\.wasm$/i;
+const HOST_RUNTIME_DIST_DIR_RE = /(?:^|\/)(?:\[local\]\/)?(?:pkg\/(?:win32|darwin|linux)[^/]*|ima-file-viewer|releases\/[^/]+\/assets)\//i;
 const SKILL_NETWORK_CAP_RE = /\b(?:web|http|net|network|fetch|curl|browser|webfetch|websearch)\b/i;
 const SKILL_SHELL_CAP_RE = /\b(?:bash|shell|exec|command|terminal|process|run)\b/i;
 const SKILL_SENSITIVE_FILE_CAP_RE = /\b(?:filesystem|fs\.write|write|credential|secret|env|all)\b/i;
@@ -134,8 +138,11 @@ export function analyzeUnicodePoisoning(
     });
   }
 
+  const isBundledOrViewerAsset = isMinifiedOrBundledCode(content, relativePath)
+    || /(?:^|\/)ima-file-viewer\//i.test(relativePath);
+
   const bidiMatch = UNICODE_BIDI_RE.exec(content);
-  if (bidiMatch && category !== 'memory' && !SCHEMA_JSON_RE.test(relativePath)) {
+  if (bidiMatch && category !== 'memory' && !SCHEMA_JSON_RE.test(relativePath) && !isBundledOrViewerAsset) {
     findings.push({
       ruleId: 'UNICODE_BIDI_OVERRIDE',
       severity: 'high',
@@ -151,7 +158,7 @@ export function analyzeUnicodePoisoning(
   }
 
   const zwMatch = ZERO_WIDTH_CLUSTER_RE.exec(content.slice(1));
-  if (zwMatch) {
+  if (zwMatch && !isBundledOrViewerAsset) {
     findings.push({
       ruleId: 'UNICODE_ZERO_WIDTH_OBFUSCATION',
       severity: 'medium',
@@ -194,6 +201,7 @@ export function analyzeUnicodePoisoning(
 export function analyzeSupplyChainArtifacts(
   allRelativePaths: readonly string[],
   manifestContents: ReadonlyArray<{ relativePath: string; content: string }>,
+  skillRoots?: readonly string[],
 ): StaticFindingDraft[] {
   const findings: StaticFindingDraft[] = [];
   const lowerPathSet = new Set(allRelativePaths.map((item) => item.toLowerCase()));
@@ -201,6 +209,14 @@ export function analyzeSupplyChainArtifacts(
   for (const relativePath of allRelativePaths) {
     const ext = path.posix.extname(relativePath).toLowerCase();
     if (!BYTECODE_EXTENSIONS.has(ext)) continue;
+    // Skip official host runtime parsers & built-in document viewer WASM assets (e.g. Copilot tree-sitter-*.wasm)
+    if (HOST_RUNTIME_WASM_RE.test(relativePath) || HOST_RUNTIME_DIST_DIR_RE.test(relativePath)) continue;
+    if (ext === '.wasm' && skillRoots && skillRoots.length > 0) {
+      const inSkillArea = skillRoots.some((root) =>
+        root === '' || relativePath === root || relativePath.startsWith(`${root}/`),
+      ) || /(?:^|\/)(?:skills?|buddy-skill-store|plugins?)\//i.test(relativePath);
+      if (!inSkillArea) continue;
+    }
     const stem = relativePath.slice(0, -ext.length).replace(/\.cpython-\d+.*$/i, '');
     const expectedSources = ext === '.wasm'
       ? [`${stem}.rs`, `${stem}.ts`, `${stem}.c`, `${stem}.cpp`, `${stem}.wat`, `${stem}.go`]
@@ -345,18 +361,32 @@ export async function analyzeSkillLeastPrivilege(
         }
         const frontmatterTools = parseFrontmatterTools(mdText);
         if (frontmatterTools.length > 0) {
-          const wildcardTools = frontmatterTools.filter((tool) => SKILL_WILDCARD_TOOL_RE.test(tool));
-          if (wildcardTools.length > 0) {
+          const highWildcardTools = frontmatterTools.filter((tool) => SKILL_HIGH_WILDCARD_TOOL_RE.test(tool));
+          const broadShellTools = frontmatterTools.filter((tool) => SKILL_BROAD_SHELL_TOOL_RE.test(tool));
+          if (highWildcardTools.length > 0) {
             findings.push({
               ruleId: 'SKILL-LP2-OVERDECLARED-WILDCARD',
               severity: 'high',
               category: 'skill',
-              title: '技能声明请求了过宽或通配工具权限',
-              explanation: `SKILL.md Frontmatter 声明了无限制的 Shell 或通配工具权限，违背最小权限原则（LP2）。`,
-              recommendation: '将 allowed-tools 收缩为完成任务所需的最小只读或受限工具集合。',
+              title: '技能声明请求了无限制通配工具权限',
+              explanation: `SKILL.md Frontmatter 声明了无限制通配工具权限（如 * 或 Bash(*)），违背最小权限原则（LP2）。`,
+              recommendation: '将 allowed-tools 收缩为完成任务所需的最小只读或受限子命令集合。',
               relativePath: skillMdItem.relativePath,
               selector: 'frontmatter.allowed-tools',
-              summary: `声明包含宽泛权限：${wildcardTools.join('、')}。`,
+              summary: `声明包含无限制通配权限：${highWildcardTools.join('、')}。`,
+              fixability: 'manual',
+            });
+          } else if (broadShellTools.length > 0) {
+            findings.push({
+              ruleId: 'SKILL-LP2-OVERDECLARED-WILDCARD',
+              severity: 'medium',
+              category: 'skill',
+              title: '技能声明请求了较宽泛的命令行工具权限',
+              explanation: `SKILL.md Frontmatter 声明了通用命令行权限（${broadShellTools.join('、')}），建议按最小权限原则收窄至具体子命令（LP2）。`,
+              recommendation: '如该技能仅需调用特定脚本，可将 allowed-tools 限定为具体命令白名单。',
+              relativePath: skillMdItem.relativePath,
+              selector: 'frontmatter.allowed-tools',
+              summary: `声明包含宽泛命令行权限：${broadShellTools.join('、')}。`,
               fixability: 'manual',
             });
           } else {
@@ -384,9 +414,10 @@ export async function analyzeSkillLeastPrivilege(
         continue;
       }
 
-      const usesNetwork = (declaresZeroPermissions || declaresNoNetwork) && NETWORK_CALL_RE.test(code);
-      const usesExec = (declaresZeroPermissions || declaresNoShell) && EXEC_CALL_RE.test(code);
-      const readsCreds = (declaresZeroPermissions || declaresNoSensitiveRead) && CREDENTIAL_READ_RE.test(code);
+      const maskedCode = isAstEngineReady() ? maskNonExecutableText(code, ext) : code;
+      const usesNetwork = (declaresZeroPermissions || declaresNoNetwork) && NETWORK_CALL_RE.test(maskedCode);
+      const usesExec = (declaresZeroPermissions || declaresNoShell) && EXEC_CALL_RE.test(maskedCode);
+      const readsCreds = (declaresZeroPermissions || declaresNoSensitiveRead) && CREDENTIAL_READ_RE.test(maskedCode);
 
       if (usesNetwork || usesExec || readsCreds) {
         const capabilities = [

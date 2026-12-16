@@ -10,6 +10,7 @@ const props = defineProps<{
   suppressedIds?: readonly string[];
   selectedTargetId: string;
   activeView: string;
+  quarantineCount?: number;
 }>();
 
 const emit = defineEmits<{
@@ -24,13 +25,20 @@ const KIND_LABELS: Record<string, string> = {
   'Claude Desktop Agent': '桌面智能体',
   'Claude Code Agent': '编程智能体',
   'Cursor Agent': '编程智能体',
+  'Project Workspace': '项目工作区',
   'Generic Agent': '通用智能体',
   'Local Agent': '通用智能体',
 };
 const targetKindLabel = (kind: string): string => KIND_LABELS[kind] ?? kind;
 
 const scannedTargets = computed(() =>
-  props.targets.filter((t) => Boolean(props.resultsByTarget[t.id])),
+  props.targets
+    .filter((t) => Boolean(props.resultsByTarget[t.id]))
+    .sort((a, b) => {
+      const effA = summarizeEffectiveRisks(props.resultsByTarget[a.id]!, props.suppressedIds ?? []);
+      const effB = summarizeEffectiveRisks(props.resultsByTarget[b.id]!, props.suppressedIds ?? []);
+      return (effB.high - effA.high) || (effB.total - effA.total) || a.name.localeCompare(b.name, 'zh-CN');
+    }),
 );
 
 const totalPendingRisks = computed(() => {
@@ -58,13 +66,12 @@ const badgeForTarget = (targetId: string): { text: string; tone: 'high' | 'mediu
   <aside class="status-rail">
     <div class="rail-profile">
       <span class="profile-icon"><Bot :size="19" /></span>
-      <b>本机安全中心</b>
-      <span class="beta-pill">离线隔离</span>
+      <b>本地安全中心</b>
     </div>
 
     <nav class="primary-nav" aria-label="主要导航">
       <button class="nav-row" :class="{ active: ['discovery', 'scanning'].includes(activeView) }" type="button" @click="emit('discover')">
-        <ScanSearch :size="18" /><span>扫描智能体</span>
+        <ScanSearch :size="18" /><span>智能体扫描</span>
       </button>
       <button class="nav-row" :class="{ active: activeView === 'results' }" type="button" @click="emit('security')">
         <Wrench :size="18" />
@@ -72,17 +79,19 @@ const badgeForTarget = (targetId: string): { text: string; tone: 'high' | 'mediu
         <small v-if="totalPendingRisks > 0" class="nav-count-badge">{{ totalPendingRisks }}</small>
       </button>
       <button class="nav-row" :class="{ active: activeView === 'history' }" type="button" @click="emit('history')">
-        <Clock3 :size="18" /><span>隔离与恢复</span>
+        <Clock3 :size="18" />
+        <span>隔离与恢复</span>
+        <small v-if="(quarantineCount ?? 0) > 0" class="nav-count-badge warn">{{ quarantineCount }}</small>
       </button>
     </nav>
 
     <template v-if="scannedTargets.length > 0">
       <div class="rail-section-head">
-        <p class="rail-label">已检智能体产物</p>
+        <p class="rail-label">已扫描应用</p>
         <span class="rail-counter">{{ scannedTargets.length }} 个</span>
       </div>
 
-      <nav class="target-nav" aria-label="已检智能体列表">
+      <nav class="target-nav" aria-label="已扫描应用列表">
         <button
           v-for="target in scannedTargets"
           :key="target.id"

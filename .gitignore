@@ -19,3 +19,4 @@ traversal-reports/
 *.pfx
 *.mobileprovision
 *.entitlements.local
+models/**/*.onnx

@@ -9,7 +9,7 @@ export default defineConfig({
     __AGENTSEC_BUILD_ANALYZER_PUBKEY__: JSON.stringify(process.env.AGENTSEC_EPHEMERAL_ANALYZER_PUBKEY ?? ''),
   },
   ssr: {
-    noExternal: ['zod'],
+    noExternal: ['zod', 'web-tree-sitter', '@huggingface/tokenizers'],
   },
   build: {
     ssr: path.resolve(projectRoot, 'src/worker/index.ts'),
@@ -19,7 +19,7 @@ export default defineConfig({
     sourcemap: true,
     minify: false,
     rollupOptions: {
-      external: [/^node:/],
+      external: [/^node:/, 'onnxruntime-node'],
       output: {
         format: 'cjs',
         entryFileNames: 'worker.cjs',

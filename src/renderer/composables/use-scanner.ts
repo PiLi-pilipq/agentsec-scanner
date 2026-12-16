@@ -31,11 +31,20 @@ export interface FixClosureFeedback {
   canUndo: boolean;
 }
 
+export interface BatchScanQueueItem {
+  targetId: string;
+  targetName: string;
+  status: 'pending' | 'scanning' | 'done';
+  highCount?: number;
+  totalCount?: number;
+}
+
 export interface BatchScanState {
   active: boolean;
   currentIndex: number;
   total: number;
   currentTargetName: string;
+  items: BatchScanQueueItem[];
 }
 
 const MIN_SINGLE_SCAN_VISUAL_MS = 650;
@@ -91,6 +100,7 @@ export function useScanner() {
     currentIndex: 0,
     total: 0,
     currentTargetName: '',
+    items: [],
   });
   const progress = ref<ScanProgressEvent>({ type: 'scan-progress', scanId: '', phase: 'discovering', percent: 0, message: '准备开始' });
   const history = ref<RemediationTransaction[]>([]);
@@ -252,7 +262,7 @@ export function useScanner() {
     lastFixFeedback.value = null;
     viewingHistoricalSnapshot.value = false;
     batchState.active = false;
-    progress.value = { type: 'scan-progress', scanId: '', phase: 'discovering', percent: 4, message: '正在初始化本地隔离扫描进程' };
+    progress.value = { type: 'scan-progress', scanId: '', phase: 'discovering', percent: 4, message: '正在初始化本地安全扫描' };
     view.value = 'scanning';
     try {
       const result = await bridge.startScan(activeId, {
@@ -264,7 +274,7 @@ export function useScanner() {
       });
       const elapsed = Date.now() - startedAt;
       if (elapsed < MIN_SINGLE_SCAN_VISUAL_MS) {
-        progress.value = { type: 'scan-progress', scanId: result.id, phase: 'finalizing', percent: 100, message: '已完成全部 21 项静态与深度分析校验' };
+        progress.value = { type: 'scan-progress', scanId: result.id, phase: 'finalizing', percent: 100, message: '安全检测已完成，正在生成报告' };
         await new Promise<void>((resolve) => window.setTimeout(resolve, MIN_SINGLE_SCAN_VISUAL_MS - elapsed));
       }
       resultsByTarget[activeId] = result;
@@ -281,15 +291,20 @@ export function useScanner() {
     }
   };
 
-  const scanAllTargets = async (): Promise<void> => {
-    if (targets.value.length === 0 || busy.value) return;
+  const runBatchScan = async (targetList: readonly TargetSummary[], label: string): Promise<void> => {
+    if (targetList.length === 0 || busy.value) return;
     busy.value = true;
     batchCancelled = false;
     error.value = '';
     notice.value = '';
     batchState.active = true;
-    batchState.total = targets.value.length;
+    batchState.total = targetList.length;
     batchState.currentIndex = 0;
+    batchState.items = targetList.map((t) => ({
+      targetId: t.id,
+      targetName: t.name,
+      status: 'pending',
+    }));
     view.value = 'scanning';
 
     let scannedTargets = 0;
@@ -297,45 +312,60 @@ export function useScanner() {
     let totalHigh = 0;
 
     try {
-      for (const [idx, target] of targets.value.entries()) {
+      for (const [idx, target] of targetList.entries()) {
         if (batchCancelled) break;
         batchState.currentIndex = idx + 1;
         batchState.currentTargetName = target.name;
+        const queueItem = batchState.items[idx];
+        if (queueItem) queueItem.status = 'scanning';
         selectedTargetId.value = target.id;
         progress.value = {
           type: 'scan-progress',
           scanId: '',
           phase: 'discovering',
-          percent: Math.max(5, Math.round((idx / targets.value.length) * 100)),
-          message: `正在体检 (${idx + 1}/${targets.value.length})：${target.name}`,
+          percent: Math.max(5, Math.round((idx / targetList.length) * 100)),
+          message: `正在扫描 (${idx + 1}/${targetList.length})：${target.name}`,
         };
         const result = await bridge.startScan(target.id, {
           enableOsvSupplyChain: scanOptions.enableOsvSupplyChain,
           enableOllamaReview: scanOptions.enableOllamaReview,
           includeSessionContext: scanOptions.includeSessionContext,
-        probeLiveMcpState: scanOptions.probeLiveMcpState,
-        includeInstalledExtensions: scanOptions.includeInstalledExtensions,
+          probeLiveMcpState: scanOptions.probeLiveMcpState,
+          includeInstalledExtensions: scanOptions.includeInstalledExtensions,
         });
         resultsByTarget[target.id] = result;
         updateTargetTimestamp(target.id, result.target.lastScanAt);
         scanResult.value = result;
+        const effective = summarizeEffectiveRisks(result, suppressedIds.value);
+        if (queueItem) {
+          queueItem.status = 'done';
+          queueItem.highCount = effective.high;
+          queueItem.totalCount = effective.total;
+        }
         scannedTargets += 1;
-        totalFindings += result.counts.total;
-        totalHigh += result.counts.high;
+        totalFindings += effective.total;
+        totalHigh += effective.high;
       }
       if (!batchCancelled) {
-        showNotice(`全机体检完成：已扫描 ${scannedTargets} 个智能体，累计发现 ${totalFindings} 项问题（高风险 ${totalHigh} 项）。`);
+        showNotice(`${label}完成：共扫描 ${scannedTargets} 个应用，发现 ${totalFindings} 项风险（高风险 ${totalHigh} 项）。`);
         view.value = 'discovery';
       }
     } catch (reason) {
       const message = toMessage(reason);
-      if (batchCancelled || message.includes('取消')) showNotice(`批量体检已中止（已完成 ${scannedTargets} 个智能体）。`);
+      if (batchCancelled || message.includes('取消')) showNotice(`批量扫描已停止（已完成 ${scannedTargets} 个应用）。`);
       else error.value = message;
       view.value = 'discovery';
     } finally {
       batchState.active = false;
       busy.value = false;
     }
+  };
+
+  const scanAllTargets = async (): Promise<void> => runBatchScan(targets.value, '全部扫描');
+
+  const scanUnscannedTargets = async (): Promise<void> => {
+    const unscanned = targets.value.filter((t) => !resultsByTarget[t.id]);
+    await runBatchScan(unscanned, '未检项扫描');
   };
 
   const exportSarif = async (): Promise<void> => {
@@ -508,8 +538,8 @@ export function useScanner() {
       lastFixFeedback.value = null;
       trustEntries.value = await bridge.listTrustEntries();
       showNotice(scope === 'skill'
-        ? '已按整个技能目录 SHA-256 指纹加入信任区（后续若文件被篡改将自动失效并重新检测）。'
-        : '已按当前文件 SHA-256 指纹加入信任区（后续若文件被篡改将自动失效并重新检测）。');
+        ? '已将该技能目录加入信任名单（如文件内容后续发生变化，将自动重新检查）。'
+        : '已将该项加入信任名单（如文件内容后续发生变化，将自动重新检查）。');
     } catch (reason) {
       error.value = toMessage(reason);
     } finally {
@@ -654,7 +684,7 @@ export function useScanner() {
     try {
       await bridge.purgeQuarantine(transactionId, sourceRelativePath);
       await refreshSecurityCenter();
-      showNotice('已从隔离区彻底清理该样本并释放空间。');
+      showNotice('已从隔离区彻底删除该文件。');
     } catch (reason) {
       error.value = toMessage(reason);
     } finally {
@@ -789,6 +819,7 @@ export function useScanner() {
     closeScanConfig,
     startScan,
     scanAllTargets,
+    scanUnscannedTargets,
     exportSarif,
     cancelScan,
     applySafeFixes,

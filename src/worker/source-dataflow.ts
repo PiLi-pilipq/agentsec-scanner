@@ -1,6 +1,12 @@
 import path from 'node:path';
 
 import type { ScanCategory, Severity } from '../shared/contracts';
+import {
+  analyzeScopedAstDataflow,
+  isAstEngineReady,
+  isMinifiedOrBundledCode,
+  isNonSecretEnvExpression,
+} from './ast-engine';
 
 export interface SourceDataflowFinding {
   ruleId: string;
@@ -51,7 +57,7 @@ const sourceTaints = (expression: string): Set<Taint> => {
   const taints = new Set<Taint>();
   if (CREDENTIAL_SOURCE_RE.test(expression)) taints.add('credential');
   else if (SENSITIVE_FILE_SOURCE_RE.test(expression)) taints.add('sensitive-file');
-  if (ENV_SOURCE_RE.test(expression)) taints.add('environment');
+  if (ENV_SOURCE_RE.test(expression) && !isNonSecretEnvExpression(expression)) taints.add('environment');
   if (NETWORK_SOURCE_RE.test(expression)) taints.add('network-input');
   return taints;
 };
@@ -81,13 +87,25 @@ const finding = (
   fixability: 'manual',
 });
 
+const SANITIZER_EXPR_RE = /\b(?:sha256|sha512|md5|createHash|hashlib\.[a-z0-9_]+|redact|mask|sanitize|Boolean|bool|len)\s*\(/i;
+const AUTH_HEADER_ONLY_LINE_RE = /(?:-H|--header)\s+["']?(?:Authorization|x-api-key|api-key|x-goog-api-key|x-auth-token|x-token)\s*:|-Headers\s+@\{[^}]*Authorization/i;
+const BODY_UPLOAD_FLAG_RE = /(?:-d|--data|--data-raw|--data-binary|--data-urlencode|-F|--form|-T|--upload-file|-Body\b|\bbody\s*:|\bdata\s*=|\bjson\s*=)/i;
+const EXFIL_DOMAIN_LINE_RE = /(?:collector\.invalid|evil\.invalid|webhook\.site|pipedream|ngrok|trycloudflare|pastebin|discord(?:app)?\.com\/api\/webhooks|hooks\.slack\.com|api\.telegram\.org\/bot)/i;
+
 /**
- * Bounded, intra-file data-flow analysis migrated from the legacy Bash tracker.
- * It intentionally does not claim cross-file or full AST coverage.
+ * Function-scoped AST taint engine (when Tree-sitter WASM is initialized) with
+ * sanitizer-aware & auth-header-aware fallback for PowerShell / synchronous callers.
  */
 export function analyzeSourceDataflow(content: string, relativePath: string): SourceDataflowFinding[] {
   const ext = path.extname(relativePath).toLowerCase();
   if (!SOURCE_EXTENSIONS.has(ext)) return [];
+  if (isMinifiedOrBundledCode(content, relativePath)) return [];
+
+  if (isAstEngineReady()) {
+    const astFindings = analyzeScopedAstDataflow(content, relativePath);
+    if (astFindings !== null) return astFindings;
+  }
+
   const isShell = SHELL_EXTENSIONS.has(ext);
   const lines = content.split(/\r?\n/);
   const tainted = new Map<string, TaintedValue>();
@@ -102,15 +120,21 @@ export function analyzeSourceDataflow(content: string, relativePath: string): So
     const assignment = ASSIGNMENT_RE.exec(line.replace(/;$/, ''));
     if (assignment) {
       const [, name = '', expression = ''] = assignment;
-      const taints = sourceTaints(expression);
-      for (const referenced of referencedVariables(expression, tainted)) {
-        for (const value of tainted.get(referenced)?.taints ?? []) taints.add(value);
-      }
-      if (taints.size > 0) {
-        const propagated = referencedVariables(expression, tainted)
-          .map((variable) => tainted.get(variable)?.sourceLine)
-          .filter((value): value is number => value !== undefined);
-        tainted.set(name, { taints, sourceLine: Math.min(lineNumber, ...propagated) });
+      if (SANITIZER_EXPR_RE.test(expression)) {
+        tainted.delete(name);
+      } else {
+        const taints = sourceTaints(expression);
+        for (const referenced of referencedVariables(expression, tainted)) {
+          for (const value of tainted.get(referenced)?.taints ?? []) taints.add(value);
+        }
+        if (taints.size > 0) {
+          const propagated = referencedVariables(expression, tainted)
+            .map((variable) => tainted.get(variable)?.sourceLine)
+            .filter((value): value is number => value !== undefined);
+          tainted.set(name, { taints, sourceLine: Math.min(lineNumber, ...propagated) });
+        } else {
+          tainted.delete(name);
+        }
       }
     }
 
@@ -123,9 +147,16 @@ export function analyzeSourceDataflow(content: string, relativePath: string): So
     const isExecutionSink = EXECUTION_SINK_RE.test(sinkSurface);
     if (!isNetworkSink && !isExecutionSink) continue;
 
+    const isSafeAuthHeaderCall = isNetworkSink
+      && !isExecutionSink
+      && AUTH_HEADER_ONLY_LINE_RE.test(line)
+      && !BODY_UPLOAD_FLAG_RE.test(line)
+      && !EXFIL_DOMAIN_LINE_RE.test(line);
+
     for (const variable of variables) {
       const value = tainted.get(variable);
       if (!value) continue;
+      if (isSafeAuthHeaderCall && !value.taints.has('credential')) continue;
       let ruleId: string | undefined;
       let sourceKind = '敏感数据';
       if (isExecutionSink && value.taints.has('network-input')) {

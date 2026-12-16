@@ -1,57 +1,123 @@
 # AgentSec Scanner
 
-AgentSec Scanner 是一款**本地优先（Local-First）的 AI 智能体安全扫描与可回滚修复桌面客户端**。它能够自动发现本机安装的各类 AI 编程智能体、桌面宿主、CLI 工具、MCP 服务与共享 Skill 仓库，在纯本地离线隔离环境中执行 **21 项静态规则、关联分析与签名深度插件检查**，并支持 SARIF 2.1.0 报告导出与可回滚安全修复。
+> **本地优先（Local-First）的 AI 智能体安全扫描、资产盘点与可逆修复桌面控制台**
 
-所有扫描与修复均在本机完成。Renderer 渲染层不拥有 Node.js 或文件系统权限，实际分析由独立 Sidecar Worker 进程及经 Ed25519 验签的深度分析插件子进程执行。
+`v0.2.1` · 规则包 `agentsec.quick.2026.12.1` · 支持 **Windows / macOS / Linux** · Vue 3 + Electron + Node.js Sidecar Worker + Tree-sitter WASM AST + 本地离线 ONNX 语义复核 + Ed25519 签名深度插件
 
-> 当前版本：`v0.2.1` · 支持 **Windows**、**macOS** 与 **Linux** 本地运行与打包。Windows 下文件权限自动修复（POSIX `chmod`）会如实标记为降级而不会误用 `mode` 代替 Windows ACL，其余智能体发现、静态扫描、深度 YARA/AST 分析、OSV 漏洞查询、Ollama 语义复核与 SARIF 导出均完整可用。
+AgentSec Scanner 能够自动发现本机安装的各类 AI 编程智能体、桌面宿主、CLI 工具、MCP 服务与共享 Skill 仓库，在纯本地离线隔离环境中执行 **23 项静态规则、多语言 Tree-sitter AST 语义精校、函数作用域与跨文件污点分析、本地离线 ONNX 提示注入复核、子代理/MCP 资产对账以及签名深度插件检查**；同时提供可预览 Diff 的安全修复向导、本地隔离区、SHA-256 防篡改指纹信任机制与 OASIS SARIF 2.1.0 标准报告导出。
+
+> **隐私与安全承诺**：默认纯离线运行，所有扫描与修复均在本机完成。Renderer 渲染层不持有 Node.js 或文件系统权限（`contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`）；原始密钥绝不落盘，仅展示脱敏摘要与原文上下文。Windows 下 POSIX `chmod` 权限修复会如实标记为平台降级（不误用 `mode` 替代 Windows ACL），其余所有发现、分析、修复、隔离与导出能力均完整可用。
 
 ---
 
-## 核心能力
+## 目录
 
-### 1. 多平台智能体自动发现与全机体检
+- [核心能力一览](#核心能力一览)
+  - [1. 多平台智能体发现与全机态势盘](#1-多平台智能体发现与全机态势盘)
+  - [2. 23 项分层静态、AST 与离线语义分析引擎](#2-23-项分层静态ast-与离线语义分析引擎)
+  - [3. 可逆修复向导、隔离区与 SHA-256 指纹信任](#3-可逆修复向导隔离区与-sha-256-指纹信任)
+  - [4. Cyber-Ops 双主题安全运维控制台](#4-cyber-ops-双主题安全运维控制台)
+- [可选扫描增强策略](#可选扫描增强策略)
+- [系统架构与安全边界](#系统架构与安全边界)
+- [快速开始](#快速开始)
+- [常见问题与启动排查](#常见问题与启动排查)
+- [校验、测试与打包命令](#校验测试与打包命令)
+- [项目目录结构](#项目目录结构)
+- [开源致谢与设计文档](#开源致谢与设计文档)
+
+---
+
+## 核心能力一览
+
+### 1. 多平台智能体发现与全机态势盘
 - **38+ 主流智能体一等适配器**：覆盖 OpenClaw、Claude Code（含伴随配置 `~/.claude.json`）、Claude Desktop、OpenAI Codex、Google Antigravity、Gemini CLI、Cursor、Windsurf、Trae / Trae CN、Qoder / Qoder CN、WorkBuddy、CodeBuddy、GitHub Copilot、VS Code Agent Host、Cline、Roo Code、Kilo Code、Continue、Kiro、OpenCode、Qwen Code、Goose、Aider、Cherry Studio、AnythingLLM、LM Studio、Ollama、Zed、Augment、通义灵码、MarsCode、文心快码、CodeMoss、`.agents` 共享 Skill 仓库、Skills Manager、CC Switch 等；
-- **目录指纹启发式发现**：自动识别未列入清单的新兴智能体与自定义 MCP/Skill 目录，并自动过滤空壳与纯日志残留卸载目录；
-- **一键全机批量体检**：支持单目标深度扫描或一键顺序巡检本机全部有效智能体。
+- **精准发现策略与手动目录审计**：自动识别未列入清单的新兴智能体，过滤空壳、纯日志残留卸载目录及普通业务项目仓库（不再把日常开发项目误纳入智能体清单）；如需审计特定代码仓库，可通过界面「添加目录」或环境变量 `AGENTSEC_PROJECT_ROOTS` 按需纳入；
+- **全机态势总览（Posture Dashboard）**：首页汇总 **综合安全评分、已扫描应用、待处理高风险、可自动修复项** 4 项核心 KPI 与各应用风险分布；支持「全部扫描」与单应用重扫，批量扫描过程实时呈现进度。
 
-### 2. 分层静态与深度分析引擎（21 项分析器）
+### 2. 23 项分层静态、AST 与离线语义分析引擎
+- **多语言 Tree-sitter WASM AST 语义精校（`ast-semantic-precision`）**：基于 `web-tree-sitter` + `@vscode/tree-sitter-wasm` 实现 **Python / JavaScript / TypeScript / TSX / Bash** 5 语言真实语法树解析，提供：
+  - **注释与 Docstring 精准屏蔽**：从语法树抹除注释和文档字符串（保持行号不变），杜绝注释示例误报；
+  - **常量折叠与轻量反混淆**：静态还原 `"ev"+"al"`、`"".join(["e","x","e","c"])`、`chr(...)` 与反射调用 `getattr(__builtins__, ...)`；
+  - **标准 API 鉴权与非敏感环境变量识别**：识别 `Authorization: Bearer` / `X-API-KEY`（含跨行 `headers` 变量）、OAuth 扫码登录轮询接口及 `*_ENDPOINT` / `*_URL` 等配置型环境变量，大幅压降常规 Skill 误报；
+  - **AST 级路径与系统命令审计**：区分目录遍历 `os.listdir + os.path.join` 与真实外部请求路径穿越，区分日志字符串/临时目录清理与真实 `rm -rf /` / `sudo` 提权；
+  - **压缩产物与宿主运行时隔离**：自动识别大型压缩 CLI/前端打包产物及宿主自带 `tree-sitter-*.wasm` / 文档预览器资产，避免跨函数短变量误连与孤立字节码误报；
+- **内置纯离线 ONNX 提示注入语义复核（`onnx-semantic-guard`）**：基于 `onnxruntime-node` 本地运行轻量级 BERT-small 提示注入分类模型（单次 ~2–5 ms，纯离线零外联），结合中英双语防御性文档上下文分析自动过滤安全指南/测试样例误报（模型未下载时自动安全降级，不影响其他 22 项引擎）；
+- **函数作用域污点流与跨文件多跳追踪**：函数级词法作用域隔离 + 哈希/脱敏净化器感知（`sha256` / `redact` / `len`）+ 多跳 `re-export` 跨模块污点追踪；
 - **多智能体配置与 TOML/JSONC 语义审计**：原生零依赖解析 Codex `config.toml`、Claude Code `settings.json` / `hooks`、OpenClaw `openclaw.json` / `exec-approvals.json` 及 IDE 宿主配置，检查网关暴露、沙箱关闭、`approval_policy = "never"`、`bypassPermissions`、宽泛 `Bash(*)` 白名单与全局自动审批；
-- **全形态 MCP 静态安全审计**：兼容 `mcpServers`、`mcp_servers`、VS Code `servers` 对象/数组、`context_servers` 与项目级配置，检测危险启动命令、未锁版本动态包（`npx`/`uvx`/`bunx`）、明文环境变量与请求头凭据、无 TLS 远程连接、超时缺失及工具投毒；
+- **全形态 MCP 静态审计与运行态对账**：兼容 `mcpServers`、`mcp_servers`、VS Code `servers` 对象/数组、`context_servers` 与项目级配置，检测危险启动命令、未锁版本动态包（`npx`/`uvx`/`bunx`）、明文凭据、无 TLS 远程连接、超时缺失及工具投毒；支持对比静态声明与宿主观测状态，识别「停用但仍生效」「未声明却加载」等偏差；
+- **子代理与扩展资产台账（Inventory）**：解析 `.claude/agents/*.md`、`agents/*.md`、`opencode.json`、`openclaw.json` 等子代理定义与权限继承链，清晰区分配置声明扩展、磁盘已扫包体与未扫扩展/缓存区域；
 - **SkillSpector 静态增强能力**：
   - **TP1–TP4 Unicode 隐写与视觉欺骗**：检测 Plane 14 Unicode Tag 隐形提示注入（ASCII Smuggling）、Trojan Source 双向控制符、零宽字符拆分混淆与西里尔同形异义字仿冒；
-  - **LP1–LP4 最小权限偏差**：比对 `SKILL.md` Frontmatter / `metadata.json` 权限声明与脚本实际联网/子进程/凭据读取行为；
-  - **SC8 / SC10 供应链静态检查**：识别无对应源码的 `.pyc`/`.pyo`/`.pyd`/`.wasm` 孤立字节码及未锁定 Commit SHA 的可变 Git 依赖；
+  - **LP1–LP4 最小权限偏差**：比对 `SKILL.md` Frontmatter / `metadata.json` 权限声明与脚本实际联网/子进程/凭据读取行为，区分无限制通配权限（高危）与普通 `Bash` 权限（中危提醒）；
+  - **SC8 / SC10 供应链静态检查**：识别扩展目录内无对应源码的 `.pyc`/`.pyo`/`.pyd`/`.wasm` 孤立字节码及未锁定 Commit SHA 的可变 Git 依赖；
 - **Snyk `agent-scan` 关联分析能力**：
-  - **Rug-Pull 基线钉扎与漂移告警**：首次扫描建立本地 SHA-256 指纹基线，后续扫描自动捕获 MCP 定义或 Skill 脚本的静默篡改；
-  - **跨组件毒性攻击链（Toxic Flows）**：关联同一智能体上的“外部不可信输入源”与“免人工确认的高权限执行策略”；
-- **源码污点数据流与无解压归档/记忆库检查**：支持 Bash、Python、JS/TS 与 PowerShell（`.ps1`）文件内污点追踪；免解压检测 ZIP/TAR/TGZ 路径穿越、符号链接与解压炸弹；只读扫描文本与 SQLite 记忆库（含 `memories_v2_1.sqlite` 等）；
-- **Phase 2 签名深度静态插件（`agentsec.analyzer.v1`）**：构建期由内存态临时 Ed25519 密钥对自动签名绑定，无需安装 Python，在独立子进程中执行多条件 YARA 行为规则、Python/JS/TS 跨文件模块 `export -> import` 污点传播、反射混淆 AST 检查以及 7z/RAR/加密/嵌套归档识别；
-- **合规标准与可选增强**：
-  - 全量告警自动映射 **OWASP MCP Top 10** 与 **OWASP SKILL Top 10** 标准标签；
-  - 支持一键导出 **OASIS SARIF 2.1.0** 标准报告（`.sarif.json`）；
-  - 可选开启 **OSV.dev 依赖 CVE 批量联网查询**（默认离线关闭，带 24h 本地缓存）；
-  - 可选开启 **本机 Ollama（仅限 `127.0.0.1:11434` 回环地址）脱敏语义复核**，辅助降低提示注入误报。
+  - **Rug-Pull 基线钉扎与漂移告警**：建立本地 SHA-256 指纹基线，后续扫描自动捕获 MCP 定义或 Skill 脚本的静默篡改；
+  - **跨组件毒性攻击链（Toxic Flows）**：关联同一智能体上的「外部不可信输入源」与「免人工确认的高权限执行策略」；
+- **无解压归档与只读记忆库检查**：免解压检测 ZIP/TAR/TGZ 路径穿越、符号链接与解压炸弹；只读扫描文本与 SQLite 记忆库（依赖 Node.js 内置 `node:sqlite`）；
+- **Phase 2 签名深度静态插件（`agentsec.analyzer.v1`）**：构建期由内存态临时 Ed25519 密钥对自动签名绑定，无需安装 Python，在独立子进程中执行近邻窗口 YARA 行为规则（排除 `127.0.0.1` 回环端口探测误报）、Python/JS/TS 跨文件模块 `export -> import` 多跳污点传播、反射混淆 AST 检查以及 7z/RAR/加密/嵌套归档识别；
+- **四态基线对比与合规标准**：自动与上次扫描基线对比（`新增 / 仍在 / 已解决 / 本次未覆盖`），全量告警映射 **OWASP MCP Top 10** 与 **OWASP SKILL Top 10**，并支持一键导出 **OASIS SARIF 2.1.0**（`.sarif.json`）。
 
-### 3. Cyber-Ops 双主题桌面研判控制台
-- 支持 **深色安全控制台（默认）与浅色模式一键切换**；
-- **Master-Detail 左右分栏研判台**：支持按规则聚合、按文件聚合与平铺三种视图，右侧常驻证据抽屉展示定位、OWASP 标签、处置建议与 Ollama 复核结论；
-- **本地误报忽略持久化**：支持将确认可信的告警标记为忽略并随时恢复；
-- **态势可视化**：内置安全健康评分环、各智能体风险堆叠条形图、OWASP Top 10 分布图以及 21 项分析引擎透明透视表。
+### 3. 可逆修复向导、隔离区与 SHA-256 指纹信任
+所有变更均遵循 **先预览 Diff / 影响说明 → 自动备份或移入隔离区 → 应用变更 → 自动复扫闭环验证 → 随时一键撤回/回滚** 流程：
+
+| 修复能力（Recipe） | 作用说明 | 默认策略 |
+| :--- | :--- | :--- |
+| `strip-unicode-poisoning` | 清除隐形 Unicode Tag / 双向控制符等隐写投毒字符 | 无感安全修复（默认勾选） |
+| `add-mcp-timeout` | 为缺少超时保护的 MCP 配置补全合理超时参数 | 无感安全修复（默认勾选） |
+| `tighten-file-permissions` | 收紧敏感配置文件与凭据的 POSIX 权限（Windows 如实降级） | 无感安全修复（默认勾选） |
+| `harden-json-config` / `harden-toml-config` | 加固高危审批策略、关闭危险旁路选项 | 需用户确认后按需勾选 |
+| `remove-dangerous-hook` | 移除存在命令注入/越权风险的危险 Hook | 需用户确认后按需勾选 |
+| `disable-mcp-server` | 安全停用存在严重风险的指定 MCP 服务 | 需用户确认后按需勾选 |
+| `quarantine-skill` / `quarantine-file` | 将高危技能目录或可疑文件移入本地隔离区（不永久删除） | 需用户确认后按需勾选 |
+
+- **本地隔离区**：记录完整原路径、文件数与 SHA-256 清单，支持「还原并加入信任」「仅还原」以及带二次确认防误触的「彻底删除」；
+- **SHA-256 指纹信任区**：支持按「单条规则 / 文件 / 整个技能目录」建立内容指纹白名单；一旦文件或技能被上游静默修改，信任自动失效并立刻恢复告警；
+- **历史扫描归档（最近 40 份）**：历史报告自动进入只读快照模式，防止基于过期报告误改当前配置。
+
+### 4. Cyber-Ops 双主题安全运维控制台
+- **双主题科技感视觉与原生字体排印**：支持通透浅色与深黑曜石 Cyber-Ops 双主题一键切换；针对 Windows / macOS 优化系统无衬线字体（Segoe UI Variable / Microsoft YaHei UI）与等宽代码字体回退，彻底避免中文字体回退错乱；
+- **智能混合单视图研判台（Master-Detail）**：
+  - 按 `高风险 / 中风险 / 低风险` 吸顶分区，**单条命中直接平铺直达、同规则多条命中自动归并折叠**，全列严格左对齐且隐藏多余英文规则 ID 噪音；
+  - 列表直接标识「可修复」与「新」角标，右侧选中告警即自动内联展示**脱敏原文上下文与红线命中高亮**，支持一键复制路径/规则 ID 及在系统文件夹中定位；
+  - **OWASP Top 10 交互下钻**：点击任意 OWASP 分布条形即可跳回研判台并自动过滤对应告警；
+  - **结构化资产台账与 23 项引擎透视**：台账按「子代理 / MCP 对账 / 扩展与 Skill / 未扫区域」卡片化呈现；分析引擎明细支持按「全部 / 有检出 / 降级或跳过」快速筛选；
+- **动态运行遥测栏**：顶栏与底部状态栏实时反映离线沙箱/增强策略状态、已扫资产覆盖率、规则包版本与本地引擎活跃状态。
+
+**常用快捷键：**
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Ctrl + K`（Windows/Linux）/ `⌘ + K`（macOS） | 聚焦顶部全局搜索框（支持按智能体、规则 ID、OWASP 标签、路径等筛选） |
+| `↑` / `↓` 或 `J` / `K` | 在「风险处置台」中快速上下切换告警项 |
+| `Esc` | 关闭当前打开的修复预览、批量向导、策略弹窗或下拉菜单 |
 
 ---
 
-## 架构概览
+## 可选扫描增强策略
+
+核心静态与深度插件分析默认**纯离线全开**；以下 5 项增强能力默认关闭，可在顶栏「离线沙箱 / 增强策略」或首页「扫描策略」弹窗中按需开启：
+
+| 增强开关 | 配置项 | 说明 |
+| :--- | :--- | :--- |
+| OSV.dev 依赖漏洞（CVE）查询 | `enableOsvSupplyChain` | 联网批量核对 lockfile / requirements 第三方包漏洞（带 24h 本地缓存） |
+| 本机 Ollama 离线语义复核 | `enableOllamaReview` | 仅连接 `127.0.0.1:11434` 回环地址，对疑似提示注入做脱敏二次研判 |
+| 近期会话上下文抽样审查 | `includeSessionContext` | 按需抽样扫描 sessions / conversations / history（最多 200 文件，输出脱敏） |
+| MCP 宿主只读运行态核验 | `probeLiveMcpState` | 仅调用受控宿主只读 `mcp list` 命令核对实际加载服务，绝不启动 MCP 进程 |
+| 已安装插件包体深度代码扫描 | `includeInstalledExtensions` | 按需抽样扫描宿主 `extensions/` 目录源码（最多 300 文件），检测凭据窃取与命令执行 |
+
+---
+
+## 系统架构与安全边界
 
 > 交互式可视化执行流程图（离线自包含 HTML，双击浏览器即可查看）：[docs/execution-flow.html](docs/execution-flow.html)
 
 ```text
-Vue 3 Renderer（无 Node.js / 文件系统权限 · 双主题研判台）
-  <-> Typed Preload Bridge（最小白名单 IPC）
-  <-> Electron Main（窗口、来源校验、SARIF 保存对话框、Worker 生命周期）
-  <-> JSON Lines over stdio（agentsec.worker.v1 + Zod Schema 校验）
-  <-> Node.js Quick Scan & Remediation Worker（21 项分析器）
-        └─> Ed25519 签名深度静态分析插件（agentsec.analyzer.v1：YARA + 跨文件 AST）
+Vue 3 Renderer（无 Node.js / 文件系统权限 · Cyber-Ops 双主题研判台）
+  <-> Typed Preload Bridge（contextBridge 最小白名单 IPC）
+  <-> Electron Main（窗口管理、来源校验、SARIF 导出对话框、Worker 生命周期）
+  <-> JSON Lines over stdio（agentsec.worker.v1 + Zod Schema 严格校验）
+  <-> Node.js Quick Scan & Remediation Worker（23 项分析器：Tree-sitter WASM AST + ONNX 语义复核 + 可逆修复 + 隔离/信任存储）
+        └─> Ed25519 验签深度静态分析插件（agentsec.analyzer.v1：近邻 YARA + 跨文件多跳 AST + 深层归档）
 ```
 
 ---
@@ -59,75 +125,137 @@ Vue 3 Renderer（无 Node.js / 文件系统权限 · 双主题研判台）
 ## 快速开始
 
 ### 环境要求
-- Node.js `22.12.0` 或更高版本（依赖内置 `node:sqlite`）
-- npm（随 Node.js 安装）
+- **Node.js**：`>= 22.12.0`（项目依赖内置 `node:sqlite` 与现代 Web/Crypto API）
+- **npm**：随 Node.js 安装（项目使用 `package-lock.json` 锁定依赖）
 
-### 安装依赖并启动
+### 安装依赖并启动桌面客户端
+
+**Windows（PowerShell）：**
 
 ```powershell
-# 1. 安装依赖
+# 1. （国内网络强烈建议）配置 Electron 二进制下载镜像
+$env:ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"
+
+# 2. 按锁文件安装依赖
 npm ci
 
-# 2. （国内网络首次下载 Electron 二进制时建议配置镜像）
-$env:ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"
-node .\node_modules\electron\install.js
+# 3. （可选，推荐）拉取本地离线 ONNX 提示注入复核模型（约 110 MB；不下载也可正常运行，对应引擎自动降级）
+# 国内网络可先设置镜像：$env:HF_ENDPOINT="https://hf-mirror.com"
+npm run download:model
 
-# 3. 构建 Worker + 签名深度插件并启动 Electron 桌面客户端
+# 4. 构建 Worker + 临时密钥签名深度插件，并启动 Electron 桌面客户端
 npm run start
 ```
 
-仅在浏览器预览前端界面（使用内置演示数据，不读取本机文件）：
+**macOS / Linux（bash / zsh）：**
+
+```bash
+# 1. （可选，国内网络建议配置镜像）
+export ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"
+
+# 2. 安装依赖
+npm ci
+
+# 3. （可选，推荐）拉取本地离线 ONNX 提示注入复核模型（国内网络可加 HF_ENDPOINT=https://hf-mirror.com）
+npm run download:model
+
+# 4. 构建并启动桌面客户端
+npm run start
+```
+
+### 仅在浏览器预览前端界面（演示模式）
+如果无需读取本机文件，只想体验前端界面与交互流程，可在安装依赖后运行（自动回退至内置演示数据 `demo-bridge.ts`）：
 
 ```powershell
 npm run dev:web
 ```
 
-可选环境变量（如自定义扫描目录 `AGENTSEC_SCAN_ROOT`、签名规则包清单、镜像地址等）参见 [.env.example](.env.example)。
+更多可选环境变量（自定义扫描根目录 `AGENTSEC_SCAN_ROOT`、数据目录 `AGENTSEC_DATA_DIR`、签名规则包覆盖 `AGENTSEC_RULE_PACK_MANIFEST`、自定义深度插件清单与镜像地址等）参见 [.env.example](.env.example)。
 
 ---
 
-## 校验、构建与打包
+## 常见问题与启动排查
 
-```powershell
-# 完整校验：Vue/TS 类型检查 + 单元测试与检测质量基准 + Electron 安全审计 + Worker/深度插件签名构建 + 前端构建
-npm run verify
-
-# 单独运行正/负标注样例检测质量基准（输出 Precision / Recall / FPR / FNR / 证据完整度）
-npm run benchmark:quality
-
-# 生成当前系统的未签名免安装应用目录（输出至 out/）
-npm run package
-
-# 打包 Windows x64 安装器（输出至 out/make/squirrel.windows/x64/*Setup.exe）
-npm run make:win
-
-# 打包 macOS 分发压缩包（输出至 out/make/zip/darwin/）
-npm run make:mac
-```
+1. **运行 `npm run start` 提示找不到 `vite` 或 `electron-forge`**
+   - 原因：尚未安装依赖（目录缺少 `node_modules`）。
+   - 解决：先设置 `$env:ELECTRON_MIRROR`（如在国内网络环境），再执行 `npm ci`。
+2. **Electron 二进制下载失败或启动报 `Electron failed to install correctly`**
+   - 原因：安装阶段从 GitHub Releases 下载 Electron 二进制中断或超时。
+   - 解决：配置镜像后单独重装 Electron 二进制：
+     ```powershell
+     $env:ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"
+     node .\node_modules\electron\install.js
+     ```
+3. **启动时提示 `Port 5173 is already in use`**
+   - 原因：[vite.renderer.config.mts](vite.renderer.config.mts) 启用了 `port: 5173` 且 `strictPort: true`（以匹配 CSP 中的本地开发连接策略）。
+   - 解决：关闭占用 `5173` 端口的其他进程后重试。
+4. **Node.js 版本过低导致 `node:sqlite` 相关报错**
+   - 解决：升级 Node.js 至 `22.12.0` 或更高版本（可通过 `node -v` 检查）。
 
 ---
 
-## 目录结构
+## 校验、测试与打包命令
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `npm run start` | 构建 Worker 与签名深度插件，并以 Electron Forge 启动本地桌面客户端 |
+| `npm run dev:web` | 仅启动 Vite 前端开发服务（使用演示数据在浏览器预览 UI） |
+| `npm run typecheck` | 执行 `vue-tsc --noEmit` 全量 TypeScript / Vue 模板类型检查 |
+| `npm run test` | 运行 Vitest 单元测试、语义回归与开源规则集成测试套件 |
+| `npm run benchmark:quality` | 运行 33 组正/负标注样例检测质量基准（当前基线：Precision 100% / Recall 100% / FPR 0%） |
+| `npm run download:model` | 拉取本地离线 ONNX 提示注入复核模型至 `models/prompt-injection-onnx/`（支持 `HF_ENDPOINT` 镜像） |
+| `npm run audit:security` | 运行 Electron 安全基线静态审计脚本 |
+| `npm run build:worker` | 单独构建 `dist-worker/worker.cjs` 并生成 Ed25519 签名绑定的深度插件 |
+| `npm run build:renderer` | 单独构建 Vue 3 渲染层静态资源 |
+| `npm run verify` | 完整 CI 校验：`typecheck` + `test` + `audit:security` + `build:worker` + `build:renderer` |
+| `npm run package` | 生成当前系统的未签名免安装应用目录（输出至 `out/`） |
+| `npm run make:win` | 打包 Windows x64 安装器（输出至 `out/make/squirrel.windows/x64/*Setup.exe`） |
+| `npm run make:mac` | 打包 macOS 分发压缩包（输出至 `out/make/zip/darwin/`） |
+
+---
+
+## 项目目录结构
 
 ```text
-src/
-  main/             # Electron 主进程、IPC 校验与 Worker 进程管理
-  preload/          # contextBridge 最小权限桥接
-  shared/           # 跨进程类型契约与 Zod Schema
-  worker/           # 智能体发现、静态扫描、TOML、OSV、Ollama、SARIF、规则包与修复引擎
-  deep-analyzer/    # Phase 2 轻量签名深度静态插件（YARA + 跨文件 AST + 深层归档）
-  renderer/         # Vue 3 双主题安全运维控制台界面
-scripts/            # Electron 安全基线审计与 Worker/插件临时密钥签名构建脚本
-tests/              # 单元测试、语义回归与开源集成测试套件
-fixtures/           # 安全/高危测试夹具与语义一致性基线样例
-specs/ & docs/      # 产品设计规格、迁移状态与 ADR 架构决策记录
+agentsec-scanner/
+├── src/
+│   ├── main/                 # Electron 主进程（窗口、来源白名单校验、SARIF 保存、Worker 管理）
+│   ├── preload/              # contextBridge 最小权限 IPC 桥接
+│   ├── shared/               # 跨进程 TypeScript 契约与 Zod Schema 校验
+│   ├── worker/               # Sidecar Worker 核心引擎
+│   │   ├── asset-discovery/  # 38+ 智能体适配器、启发式发现与目录遍历引擎
+│   │   ├── ast-engine.ts     # 多语言 Tree-sitter WASM AST 引擎（反混淆/鉴权识别/作用域污点/跨文件摘要）
+│   │   ├── onnx-semantic-guard.ts # 内置纯离线 ONNX 提示注入语义分类与双语防御语境复核
+│   │   ├── scanner.ts        # 静态规则、AST/污点流、归档/记忆库与关联扫描调度
+│   │   ├── mcp-reconcile.ts  # MCP 静态声明 vs 宿主运行态对账
+│   │   ├── asset-inventory.ts# 子代理权限继承链与扩展资产盘点
+│   │   ├── remediation*.ts   # 可逆修复配方、Diff 生成与事务备份回滚
+│   │   ├── quarantine.ts     # 本地隔离区管理（还原/信任/清理）
+│   │   ├── trust-store.ts    # SHA-256 防篡改指纹信任库
+│   │   ├── osv-scanner.ts    # 可选 OSV.dev 供应链 CVE 批量查询（24h 缓存）
+│   │   ├── ollama-judge.ts   # 可选本机 127.0.0.1 Ollama 脱敏语义复核
+│   │   └── sarif.ts          # OASIS SARIF 2.1.0 报告生成
+│   ├── deep-analyzer/        # Phase 2 Ed25519 签名深度静态插件（YARA + 跨文件 AST + 7z/RAR）
+│   └── renderer/             # Vue 3 Cyber-Ops 双主题桌面控制台
+│       ├── components/       # TopBar、StatusRail、AgentDiscoveryView、ScanProgressView、
+│       │                     # ResultsView、BatchRemediationModal、HistoryView、BottomStatusBar
+│       ├── composables/      # use-scanner.ts 状态编排、批量队列与 IPC 桥接
+│       ├── utils/            # 安全评分、有效风险汇总与覆盖缺口评估
+│       └── styles.css        # 深浅双主题设计系统与响应式样式
+├── scripts/                  # Worker/插件临时 Ed25519 签名构建与 Electron 安全审计脚本
+├── tests/                    # 单元测试、质量基准、语义回归与集成测试套件
+├── fixtures/                 # 安全/高危测试夹具与语义一致性基线样例
+├── specs/                    # 产品规格、需求、设计与任务文档
+└── docs/                     # 架构决策记录（ADR）与交互式执行流程图
 ```
 
 ---
 
-## 开源致谢与参考文档
+## 开源致谢与设计文档
 
-- 第三方开源规则与架构致谢详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-- [Worker 运行时架构决策](docs/adr/0001-worker-runtime.md)
-- [安全扫描产品化设计](specs/security-scan-productization/design.md)
-- [智能体发现入口设计](specs/agent-discovery-entry/design.md)
+- 第三方开源规则与架构致谢：[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- 交互式执行流程图：[docs/execution-flow.html](docs/execution-flow.html)
+- Worker 运行时架构决策：[docs/adr/0001-worker-runtime.md](docs/adr/0001-worker-runtime.md)
+- 安全扫描产品化设计：[specs/security-scan-productization/design.md](specs/security-scan-productization/design.md)
+- 智能体发现入口设计：[specs/agent-discovery-entry/design.md](specs/agent-discovery-entry/design.md)
+- 深度扫描与恢复设计：[specs/quick-deep-scan-restoration/design.md](specs/quick-deep-scan-restoration/design.md)

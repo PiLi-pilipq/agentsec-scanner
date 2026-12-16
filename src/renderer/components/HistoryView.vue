@@ -138,16 +138,16 @@ const handlePurgeClick = (item: QuarantineItem): void => {
       <div class="result-title">
         <span class="result-symbol clean"><History :size="23" /></span>
         <div>
-          <h1>隔离区、信任区与回滚记录</h1>
-          <p>管理已移入隔离区的技能样本、SHA-256 指纹白名单以及可一键回滚的配置修改记录。</p>
+          <h1>隔离区、信任名单与回滚记录</h1>
+          <p>统一管理已隔离文件、内容指纹信任名单，以及支持一键撤销的修复记录。</p>
         </div>
       </div>
     </header>
 
     <div class="history-summary">
-      <div><span>隔离区样本</span><p><b>{{ activeQuarantineCount }}</b><small> 项隔离中</small></p></div>
-      <div><span>指纹信任区</span><p><b>{{ activeTrustCount }}</b><small> 条生效中</small></p></div>
-      <div><span>可一键回滚</span><p><b>{{ history.filter((item) => item.status === 'applied').length }}</b><small> 次变更</small></p></div>
+      <div><span>隔离区文件</span><p><b>{{ activeQuarantineCount }}</b><small> 项隔离中</small></p></div>
+      <div><span>信任名单</span><p><b>{{ activeTrustCount }}</b><small> 条生效中</small></p></div>
+      <div><span>可撤销修改</span><p><b>{{ history.filter((item) => item.status === 'applied').length }}</b><small> 条记录</small></p></div>
     </div>
 
     <div class="result-tabs-bar">
@@ -156,13 +156,13 @@ const handlePurgeClick = (item: QuarantineItem): void => {
           <PackageX :size="14" />隔离区 <span>{{ activeQuarantineCount }}</span>
         </button>
         <button type="button" class="result-tab" :class="{ active: activeTab === 'trust' }" @click="activeTab = 'trust'">
-          <Fingerprint :size="14" />指纹信任区 <span>{{ trustEntries.length }}</span>
+          <Fingerprint :size="14" />信任名单 <span>{{ trustEntries.length }}</span>
         </button>
         <button type="button" class="result-tab" :class="{ active: activeTab === 'remediations' }" @click="activeTab = 'remediations'">
-          <CornerUpLeft :size="14" />配置回滚记录 <span>{{ history.length }}</span>
+          <CornerUpLeft :size="14" />修复与回滚记录 <span>{{ history.length }}</span>
         </button>
         <button type="button" class="result-tab" :class="{ active: activeTab === 'scans' }" @click="activeTab = 'scans'">
-          <FileText :size="14" />历史报告归档 <span>{{ scanHistory.length }}</span>
+          <FileText :size="14" />历史安全报告 <span>{{ scanHistory.length }}</span>
         </button>
       </div>
     </div>
@@ -172,13 +172,13 @@ const handlePurgeClick = (item: QuarantineItem): void => {
       <div class="section-toolbar">
         <div>
           <h2>本地隔离区</h2>
-          <span>被隔离的技能目录或文件不会永久删除，支持原位还原或“还原并按指纹加入信任”</span>
+          <span>隔离文件不会被永久删除，可随时原位还原，或还原并加入信任名单</span>
         </div>
         <span v-if="query" class="filter-note">已按“{{ query }}”筛选</span>
       </div>
       <div v-if="quarantineItems.length === 0" class="table-empty">
         <ShieldCheck :size="24" />
-        <span><b>隔离区干干净净</b><small>当前没有被隔离的技能或可疑文件。所有隔离操作均保留完整原路径与 SHA-256 校验。</small></span>
+        <span><b>隔离区暂无文件</b><small>当前没有被隔离的技能或文件。所有隔离项均保留原路径与校验信息，可随时恢复。</small></span>
       </div>
       <div v-else-if="filteredQuarantine.length === 0" class="table-empty">
         <span><b>没有匹配的隔离项</b><small>请调整顶部搜索关键词。</small></span>
@@ -215,14 +215,25 @@ const handlePurgeClick = (item: QuarantineItem): void => {
             >
               <CornerUpLeft :size="14" />仅还原
             </button>
-            <button
-              type="button"
-              class="danger-ghost-btn"
-              :disabled="busy"
-              @click="handlePurgeClick(item)"
-            >
-              <Trash2 :size="14" />{{ confirmingPurgeKey === quarantineKey(item) ? '确认彻底删除？' : '彻底删除' }}
-            </button>
+            <span class="purge-confirm-group">
+              <button
+                type="button"
+                class="danger-ghost-btn"
+                :disabled="busy"
+                @click="handlePurgeClick(item)"
+              >
+                <Trash2 :size="14" />{{ confirmingPurgeKey === quarantineKey(item) ? '确认彻底删除？' : '彻底删除' }}
+              </button>
+              <button
+                v-if="confirmingPurgeKey === quarantineKey(item)"
+                type="button"
+                class="row-action"
+                :disabled="busy"
+                @click="confirmingPurgeKey = ''"
+              >
+                取消
+              </button>
+            </span>
           </div>
         </article>
       </div>
@@ -232,8 +243,8 @@ const handlePurgeClick = (item: QuarantineItem): void => {
     <div v-else-if="activeTab === 'trust'" class="history-table">
       <div class="section-toolbar">
         <div>
-          <h2>SHA-256 指纹信任区</h2>
-          <span>仅对内容完全一致的版本生效；一旦文件或技能被静默修改，信任将自动失效并立刻恢复预警</span>
+          <h2>信任名单（内容指纹防篡改）</h2>
+          <span>仅对内容未发生变化的当前版本生效；一旦文件被修改，信任将自动失效并重新预警</span>
         </div>
         <button
           v-if="staleTrustCount > 0"
@@ -242,12 +253,12 @@ const handlePurgeClick = (item: QuarantineItem): void => {
           :disabled="busy"
           @click="emit('prune-trust')"
         >
-          <Sparkles :size="14" />清除失效项 ({{ staleTrustCount }})
+          <Sparkles :size="14" />清理失效记录 ({{ staleTrustCount }})
         </button>
       </div>
       <div v-if="trustEntries.length === 0" class="table-empty">
         <Fingerprint :size="24" />
-        <span><b>暂无指纹信任规则</b><small>在扫描结果详情页点击“按指纹信任”或“信任此技能”后，条目会集中在此统一管理。</small></span>
+        <span><b>暂无信任记录</b><small>在风险详情中将确认可信的项目加入信任后，会集中显示在此统一管理。</small></span>
       </div>
       <div v-else-if="filteredTrust.length === 0" class="table-empty">
         <span><b>没有匹配的信任项</b><small>请调整顶部搜索关键词。</small></span>
@@ -287,11 +298,11 @@ const handlePurgeClick = (item: QuarantineItem): void => {
     <!-- Tab 3: Remediation Transactions -->
     <div v-else-if="activeTab === 'remediations'" class="history-table">
       <div class="section-toolbar">
-        <div><h2>修复事务列表</h2><span>{{ filteredHistory.length }} 项</span></div>
+        <div><h2>修复与回滚记录</h2><span>共 {{ filteredHistory.length }} 条</span></div>
         <span v-if="query" class="filter-note">已按“{{ query }}”筛选</span>
       </div>
-      <div class="history-table-head"><span>时间</span><span>操作</span><span>变更</span><span>状态</span><span>处理</span></div>
-      <div v-if="history.length === 0" class="table-empty"><ShieldCheck :size="24" /><span><b>暂无修复记录</b><small>扫描不会在未经确认时修改任何配置文件。</small></span></div>
+      <div class="history-table-head"><span>时间</span><span>操作内容</span><span>影响项</span><span>状态</span><span>操作</span></div>
+      <div v-if="history.length === 0" class="table-empty"><ShieldCheck :size="24" /><span><b>暂无修复记录</b><small>扫描过程为纯只读模式，未经您确认不会修改任何配置或文件。</small></span></div>
       <div v-else-if="filteredHistory.length === 0" class="table-empty"><span><b>没有匹配的修复记录</b><small>请调整顶部搜索内容。</small></span></div>
       <template v-else>
         <article v-for="item in filteredHistory" :key="item.id" class="history-row">
@@ -310,10 +321,10 @@ const handlePurgeClick = (item: QuarantineItem): void => {
     <!-- Tab 4: Scan History -->
     <div v-else class="history-table">
       <div class="section-toolbar">
-        <div><h2>历史扫描记录（最近 40 份）</h2><span>{{ filteredScans.length }} 份</span></div>
+        <div><h2>历史安全报告（保留最近 40 份）</h2><span>{{ filteredScans.length }} 份</span></div>
         <span v-if="query" class="filter-note">已按“{{ query }}”筛选</span>
       </div>
-      <div class="history-table-head"><span>时间</span><span>智能体与覆盖</span><span>检出风险</span><span>较上次变化</span><span>操作</span></div>
+      <div class="history-table-head"><span>扫描时间</span><span>应用与范围</span><span>发现风险</span><span>较上次变化</span><span>操作</span></div>
       <div v-if="scanHistory.length === 0" class="table-empty"><FileText :size="24" /><span><b>暂无历史扫描记录</b><small>完成任意一次扫描后将自动保存在本地。</small></span></div>
       <div v-else-if="filteredScans.length === 0" class="table-empty"><span><b>没有匹配的扫描记录</b><small>请调整顶部搜索内容。</small></span></div>
       <template v-else>

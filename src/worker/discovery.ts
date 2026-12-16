@@ -961,15 +961,21 @@ const discoverProjectWorkspaces = async (
   const envRoots = process.env.AGENTSEC_PROJECT_ROOTS?.split(path.delimiter).filter(Boolean) ?? [];
   candidates.push(...envRoots);
 
-  const claudeJson = await readJsonRecord(path.join(ctx.userHome, '.claude.json'));
-  if (claudeJson && typeof claudeJson.projects === 'object' && claudeJson.projects !== null && !Array.isArray(claudeJson.projects)) {
-    for (const key of Object.keys(claudeJson.projects as Record<string, unknown>)) {
-      if (key.trim()) candidates.push(key.trim());
+  // Only inspect recent project paths from Claude/Codex history when explicitly opted in;
+  // ordinary user business project folders (e.g. a local app repo) must not pollute the AI agent inventory by default.
+  if (process.env.AGENTSEC_DISCOVER_RECENT_PROJECTS === '1') {
+    const claudeJson = await readJsonRecord(path.join(ctx.userHome, '.claude.json'));
+    if (claudeJson && typeof claudeJson.projects === 'object' && claudeJson.projects !== null && !Array.isArray(claudeJson.projects)) {
+      for (const key of Object.keys(claudeJson.projects as Record<string, unknown>)) {
+        if (key.trim()) candidates.push(key.trim());
+      }
     }
+
+    const codexProjects = await extractCodexProjectPaths(path.join(ctx.userHome, '.codex', 'config.toml'));
+    candidates.push(...codexProjects);
   }
 
-  const codexProjects = await extractCodexProjectPaths(path.join(ctx.userHome, '.codex', 'config.toml'));
-  candidates.push(...codexProjects);
+  if (candidates.length === 0) return [];
 
   const results: string[] = [];
   const seen = new Set<string>(knownCanonicalRoots);
@@ -1125,16 +1131,20 @@ export async function discoverTargets(): Promise<InternalTarget[]> {
     }
   }
 
-  const projectRoots = await discoverProjectWorkspaces(ctx, seenCanonicalRoots);
-  for (const projectRoot of projectRoots) {
-    const key = projectRoot.toLowerCase();
-    if (seenCanonicalRoots.has(key)) continue;
-    try {
-      const target = await registerTarget(projectRoot, { isProjectWorkspace: true });
-      seenCanonicalRoots.add(key);
-      discovered.push(target);
-    } catch {
-      // Ignore transient filesystem errors during project workspace discovery.
+  // Project workspaces are only included when explicitly configured via AGENTSEC_PROJECT_ROOTS
+  // or AGENTSEC_DISCOVER_RECENT_PROJECTS=1 (or manually added via "添加目录").
+  if (process.env.AGENTSEC_PROJECT_ROOTS || process.env.AGENTSEC_DISCOVER_RECENT_PROJECTS === '1') {
+    const projectRoots = await discoverProjectWorkspaces(ctx, seenCanonicalRoots);
+    for (const projectRoot of projectRoots) {
+      const key = projectRoot.toLowerCase();
+      if (seenCanonicalRoots.has(key)) continue;
+      try {
+        const target = await registerTarget(projectRoot, { isProjectWorkspace: true });
+        seenCanonicalRoots.add(key);
+        discovered.push(target);
+      } catch {
+        // Ignore transient filesystem errors during project workspace discovery.
+      }
     }
   }
 

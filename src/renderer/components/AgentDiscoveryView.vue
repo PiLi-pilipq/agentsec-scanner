@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import {
+  Activity,
+  ArrowUpDown,
   BarChart3,
   BotOff,
   CheckCircle2,
@@ -17,12 +19,13 @@ import {
   ScanSearch,
   Settings2,
   ShieldAlert,
+  ShieldCheck,
   Wrench,
   X,
 } from '@lucide/vue';
 import { computed, ref } from 'vue';
 import type { ScanOptions, ScanResult, TargetSummary } from '../../shared/contracts';
-import { hasSubstantiveCoverageGap, summarizeEffectiveRisks } from '../utils/score';
+import { computeSecurityScore, hasSubstantiveCoverageGap, summarizeEffectiveRisks } from '../utils/score';
 
 const props = defineProps<{
   targets: TargetSummary[];
@@ -44,6 +47,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   scan: [];
   'scan-all': [];
+  'scan-unscanned': [];
   choose: [];
   'open-config': [];
   'close-config': [];
@@ -51,6 +55,17 @@ const emit = defineEmits<{
   'quick-scan': [targetId: string];
   'view-report': [targetId: string];
 }>();
+
+const SUPPORTED_HOSTS_PREVIEW = [
+  'Claude Code',
+  'Cursor',
+  'OpenAI Codex',
+  'OpenClaw',
+  'Windsurf',
+  'Antigravity',
+  'Gemini CLI',
+  'MCP Servers',
+];
 
 const KIND_LABELS: Record<string, string> = {
   'OpenClaw Agent': 'OpenClaw 智能体',
@@ -64,7 +79,19 @@ const KIND_LABELS: Record<string, string> = {
 const targetKindLabel = (kind: string): string => KIND_LABELS[kind] ?? kind;
 
 type GroupFilter = 'all' | 'coding' | 'desktop' | 'project' | 'ecosystem' | 'risky';
+type SortField = 'risk' | 'name' | 'files';
 const activeGroup = ref<GroupFilter>('all');
+const sortField = ref<SortField>('risk');
+const sortDesc = ref(true);
+
+const toggleSort = (field: SortField): void => {
+  if (sortField.value === field) {
+    sortDesc.value = !sortDesc.value;
+  } else {
+    sortField.value = field;
+    sortDesc.value = field !== 'name';
+  }
+};
 
 const classifyGroup = (kind: string): 'coding' | 'desktop' | 'project' | 'ecosystem' => {
   const label = targetKindLabel(kind);
@@ -97,9 +124,18 @@ const effectiveForTarget = (targetId: string) => {
   return res ? summarizeEffectiveRisks(res, props.suppressedIds ?? []) : undefined;
 };
 
+const scoreForTarget = (targetId: string): number | undefined => {
+  const res = props.resultsByTarget[targetId];
+  if (!res || res.filesScanned === 0) return undefined;
+  return computeSecurityScore(res, props.suppressedIds ?? []);
+};
+
+const scoreToneFor = (score: number): 'clean' | 'medium' | 'high' =>
+  score >= 85 ? 'clean' : score >= 60 ? 'medium' : 'high';
+
 const filteredTargets = computed(() => {
   const q = props.query.trim().toLocaleLowerCase('zh-CN');
-  return props.targets.filter((target) => {
+  const list = props.targets.filter((target) => {
     const label = targetKindLabel(target.kind);
     if (activeGroup.value === 'risky') {
       const effective = effectiveForTarget(target.id);
@@ -111,6 +147,25 @@ const filteredTargets = computed(() => {
     return [target.name, label, target.adapterId ?? '', target.detectedVersion ?? '']
       .some((v) => v.toLocaleLowerCase('zh-CN').includes(q));
   });
+
+  const dir = sortDesc.value ? -1 : 1;
+  return [...list].sort((a, b) => {
+    if (sortField.value === 'name') {
+      return a.name.localeCompare(b.name, 'zh-CN') * dir;
+    }
+    if (sortField.value === 'files') {
+      const filesA = props.resultsByTarget[a.id]?.filesScanned ?? -1;
+      const filesB = props.resultsByTarget[b.id]?.filesScanned ?? -1;
+      return (filesA - filesB) * dir;
+    }
+    const effA = effectiveForTarget(a.id);
+    const effB = effectiveForTarget(b.id);
+    const highDiff = (effA?.high ?? -1) - (effB?.high ?? -1);
+    if (highDiff !== 0) return highDiff * dir;
+    const totalDiff = (effA?.total ?? -1) - (effB?.total ?? -1);
+    if (totalDiff !== 0) return totalDiff * dir;
+    return a.name.localeCompare(b.name, 'zh-CN');
+  });
 });
 
 const postureStats = computed(() => {
@@ -118,6 +173,9 @@ const postureStats = computed(() => {
   let riskyAgents = 0;
   let highFindings = 0;
   let totalFindings = 0;
+  let actionableFixes = 0;
+  let scoreSum = 0;
+  let scoredCount = 0;
   for (const t of props.targets) {
     const res = props.resultsByTarget[t.id];
     if (!res) continue;
@@ -126,8 +184,15 @@ const postureStats = computed(() => {
     if (effective.total > 0) riskyAgents += 1;
     highFindings += effective.high;
     totalFindings += effective.total;
+    actionableFixes += res.findings.filter((f) => Boolean(f.recipeId)).length;
+    if (res.filesScanned > 0) {
+      scoreSum += computeSecurityScore(res, props.suppressedIds ?? []);
+      scoredCount += 1;
+    }
   }
-  return { scanned, riskyAgents, highFindings, totalFindings };
+  const avgScore = scoredCount > 0 ? Math.round(scoreSum / scoredCount) : null;
+  const unscannedCount = Math.max(0, props.targets.length - scanned);
+  return { scanned, unscannedCount, riskyAgents, highFindings, totalFindings, actionableFixes, avgScore };
 });
 
 const visibleGroupChips = computed(() => {
@@ -171,21 +236,30 @@ const riskDistributionBars = computed(() => {
   <section class="discovery-view">
     <header class="page-header discovery-page-header">
       <div>
-        <h1>本机智能体发现与扫描</h1>
-        <p>统一在此识别本机智能体资产、配置扫描策略并发起体检；扫描完成后前往「风险与修复」处置检测产物。</p>
+        <h1>本机 AI 智能体扫描</h1>
+        <p>自动识别已安装的 AI 应用与扩展，扫描完成后可在「风险与修复」中一键处理安全隐患。</p>
       </div>
       <div class="page-actions">
         <button class="secondary-action" type="button" :disabled="busy" @click="emit('choose')">
-          <FolderPlus :size="15" />添加项目/目录
+          <FolderPlus :size="15" />添加目录
         </button>
         <button class="secondary-action" type="button" :disabled="busy" @click="emit('open-config')">
-          <Settings2 :size="15" />扫描策略<template v-if="enabledOptionCount > 0"> ({{ enabledOptionCount }})</template>
+          <Settings2 :size="15" />扫描设置<template v-if="enabledOptionCount > 0"> ({{ enabledOptionCount }})</template>
         </button>
         <button v-if="completed && !busy" class="secondary-action" type="button" @click="emit('scan')">
-          <RefreshCw :size="15" />重新发现
+          <RefreshCw :size="15" />重新识别
+        </button>
+        <button
+          v-if="completed && postureStats.scanned > 0 && postureStats.unscannedCount > 0"
+          class="secondary-action"
+          type="button"
+          :disabled="busy"
+          @click="emit('scan-unscanned')"
+        >
+          <ScanLine :size="15" />扫描未检项 ({{ postureStats.unscannedCount }})
         </button>
         <button v-if="completed && targets.length > 0" class="primary-action glow-btn" type="button" :disabled="busy" @click="emit('scan-all')">
-          <Layers :size="15" />一键全机体检 ({{ targets.length }})
+          <Layers :size="15" />全部扫描 ({{ targets.length }})
         </button>
       </div>
     </header>
@@ -207,42 +281,71 @@ const riskDistributionBars = computed(() => {
       </div>
 
       <div class="radar-copy" :role="busy ? 'status' : undefined" aria-live="polite">
-        <span class="radar-eyebrow">LOCAL AGENT ASSET DISCOVERY</span>
-        <h2>{{ busy ? '正在检索这台电脑的智能体资产' : '发现本机已安装的 AI 智能体' }}</h2>
-        <p>{{ busy ? '正在核验 38 类智能体适配器与目录指纹，自动剔除空壳卸载残留目录…' : '仅探测有效配置、扩展Skill与 MCP 宿主目录，发现阶段不读取任何聊天内容或密钥。' }}</p>
+        <h2>{{ busy ? '正在识别本机已安装的 AI 应用' : '扫描本机已安装的 AI 智能体' }}</h2>
+        <p>{{ busy ? '正在检查常见 AI 编程工具、桌面客户端、Skill 扩展与 MCP 服务目录…' : '自动识别本机 AI 工具的配置、Skill 扩展与 MCP 服务，全程不读取您的对话记录与密钥。' }}</p>
       </div>
 
       <button v-if="!busy" class="primary-action glow-btn radar-action" type="button" @click="emit('scan')">
         <ScanSearch :size="17" />开始扫描本机智能体
       </button>
 
-      <div class="radar-privacy"><CheckCircle2 :size="14" /><span>纯本地元数据探测 · 自动发现用户宿主与项目工作区 · 静态引擎待命</span></div>
+      <div class="radar-host-chips" aria-label="支持自动识别的典型智能体">
+        <span v-for="host in SUPPORTED_HOSTS_PREVIEW" :key="host" class="radar-host-chip">{{ host }}</span>
+      </div>
+
+      <div class="radar-privacy"><CheckCircle2 :size="14" /><span>全部检测均在本地完成，不上传任何隐私数据</span></div>
     </section>
 
     <template v-else>
-      <div class="posture-kpi-grid">
-        <div class="kpi-card">
-          <span>有效智能体资产</span>
-          <strong>{{ targets.length }} <small>个</small></strong>
-          <p>均含可审计配置、Skill 或 MCP 文件</p>
+      <div class="posture-kpi-grid four-col">
+        <div
+          class="kpi-card"
+          :class="postureStats.avgScore === null ? 'accent' : scoreToneFor(postureStats.avgScore) === 'clean' ? 'success' : scoreToneFor(postureStats.avgScore) === 'medium' ? 'warning' : 'danger'"
+        >
+          <div class="kpi-head-row">
+            <span>综合安全评分</span>
+            <span class="kpi-icon-chip"><Activity :size="14" /></span>
+          </div>
+          <strong>
+            {{ postureStats.avgScore === null ? '—' : postureStats.avgScore }}
+            <small v-if="postureStats.avgScore !== null">/ 100</small>
+          </strong>
+          <p>{{ postureStats.avgScore === null ? '完成任意扫描后自动计算评分' : postureStats.avgScore >= 85 ? '整体安全状况良好' : '建议优先处理高风险问题' }}</p>
         </div>
+
         <div class="kpi-card accent">
-          <span>已体检覆盖</span>
+          <div class="kpi-head-row">
+            <span>已扫描应用</span>
+            <span class="kpi-icon-chip"><ShieldCheck :size="14" /></span>
+          </div>
           <strong>{{ postureStats.scanned }} <small>/ {{ targets.length }}</small></strong>
-          <p>{{ postureStats.scanned === 0 ? '点击“开始扫描”或右上角“一键全机体检”' : `已完成 ${Math.round((postureStats.scanned / Math.max(targets.length, 1)) * 100)}% 资产巡检` }}</p>
+          <p>{{ postureStats.scanned === 0 ? '可点击单项“开始扫描”或右上角“全部扫描”' : `已覆盖 ${Math.round((postureStats.scanned / Math.max(targets.length, 1)) * 100)}% 已识别应用` }}</p>
         </div>
+
         <div class="kpi-card" :class="{ danger: postureStats.highFindings > 0 }">
-          <span>待处置高危风险</span>
+          <div class="kpi-head-row">
+            <span>待处理高风险</span>
+            <span class="kpi-icon-chip"><ShieldAlert :size="14" /></span>
+          </div>
           <strong>{{ postureStats.highFindings }} <small>项</small></strong>
-          <p>共检出 {{ postureStats.totalFindings }} 项待关注风险（涉及 {{ postureStats.riskyAgents }} 个对象）</p>
+          <p>共发现 {{ postureStats.totalFindings }} 项风险（涉及 {{ postureStats.riskyAgents }} 个应用）</p>
+        </div>
+
+        <div class="kpi-card" :class="{ success: postureStats.actionableFixes > 0 }">
+          <div class="kpi-head-row">
+            <span>可自动修复</span>
+            <span class="kpi-icon-chip"><Wrench :size="14" /></span>
+          </div>
+          <strong>{{ postureStats.actionableFixes }} <small>项</small></strong>
+          <p>{{ postureStats.actionableFixes > 0 ? '支持变更预览、自动备份与一键撤回' : '发现可自动修复项后将在此汇总' }}</p>
         </div>
       </div>
 
       <section v-if="riskDistributionBars.length > 1" class="chart-card">
         <div class="chart-card-head">
           <div>
-            <h2><BarChart3 :size="15" />各智能体风险分布排行</h2>
-            <span>点击任意条形即可进入「风险与修复」处置对应检测产物</span>
+            <h2><BarChart3 :size="15" />各应用风险分布</h2>
+            <span>点击任意条目即可查看详细报告并修复</span>
           </div>
           <div class="chart-legend">
             <span><i class="legend-dot high" />高风险</span>
@@ -289,50 +392,52 @@ const riskDistributionBars = computed(() => {
               存在风险 ({{ postureStats.riskyAgents }})
             </button>
           </div>
-          <span class="toolbar-meta">显示 {{ filteredTargets.length }} 个对象</span>
+          <span class="toolbar-meta">共 {{ filteredTargets.length }} 个应用</span>
         </div>
 
         <div v-if="targets.length === 0" class="discovery-state empty-result">
           <span class="discovery-state-icon"><BotOff :size="27" /></span>
-          <div><b>未发现包含有效资产的已知智能体</b><span>可以手动添加一个自定义智能体数据目录进行扫描。</span></div>
+          <div><b>未自动发现已安装的 AI 应用</b><span>您可以点击「添加目录」手动选择项目或智能体配置目录进行扫描。</span></div>
           <button class="secondary-action" type="button" @click="emit('choose')">添加目录</button>
         </div>
 
         <div v-else-if="filteredTargets.length === 0" class="table-empty">
-          <span><b>当前分类或搜索条件下无匹配智能体</b><small>请切换上方分类标签或清空顶部搜索关键词。</small></span>
+          <span><b>当前筛选条件下暂无匹配应用</b><small>请切换上方分类标签或清空搜索关键词。</small></span>
         </div>
 
         <div v-else class="discovery-table" role="table" aria-label="已发现智能体">
-          <div class="discovery-table-head" role="row">
-            <span>安全状态</span>
-            <span>智能体名称</span>
-            <span>类别</span>
-            <span>版本</span>
-            <span>扫描覆盖</span>
+          <div class="discovery-table-head upgraded" role="row">
+            <button type="button" class="sort-header-btn" :class="{ active: sortField === 'risk' }" @click="toggleSort('risk')">
+              安全评分 <ArrowUpDown :size="12" />
+            </button>
+            <button type="button" class="sort-header-btn" :class="{ active: sortField === 'name' }" @click="toggleSort('name')">
+              应用名称 <ArrowUpDown :size="12" />
+            </button>
+            <span>类型与版本</span>
+            <span>风险统计</span>
+            <button type="button" class="sort-header-btn" :class="{ active: sortField === 'files' }" @click="toggleSort('files')">
+              扫描范围 <ArrowUpDown :size="12" />
+            </button>
             <span>操作</span>
           </div>
           <div
             v-for="(target, index) in filteredTargets"
             :key="target.id"
-            class="discovery-table-row stagger-row"
+            class="discovery-table-row upgraded stagger-row"
+            :class="{ clickable: Boolean(resultsByTarget[target.id]) }"
             :style="{ '--stagger': `${Math.min(index, 12) * 24}ms` }"
             role="row"
+            @click="resultsByTarget[target.id] && emit('view-report', target.id)"
           >
             <span>
               <template v-if="resultsByTarget[target.id]">
                 <span v-if="resultsByTarget[target.id]!.filesScanned === 0" class="posture-badge neutral">无有效文件</span>
-                <span v-else-if="(effectiveForTarget(target.id)?.high ?? 0) > 0" class="posture-badge high">
-                  <ShieldAlert :size="12" />{{ effectiveForTarget(target.id)!.high }} 高危
-                </span>
-                <span v-else-if="(effectiveForTarget(target.id)?.total ?? 0) > 0" class="posture-badge medium">
-                  {{ effectiveForTarget(target.id)!.total }} 风险
-                </span>
-                <span v-else-if="hasSubstantiveCoverageGap(resultsByTarget[target.id]!)" class="posture-badge medium">
-                  部分覆盖
+                <span v-else-if="scoreForTarget(target.id) !== undefined" class="score-mini-badge" :class="scoreToneFor(scoreForTarget(target.id)!)">
+                  {{ scoreForTarget(target.id) }} 分
                 </span>
                 <span v-else class="posture-badge clean"><CheckCircle2 :size="12" />未见异常</span>
               </template>
-              <span v-else class="asset-state"><span class="status-dot" />待体检</span>
+              <span v-else class="asset-state"><span class="status-dot" />未扫描</span>
             </span>
 
             <span class="asset-name">
@@ -340,16 +445,33 @@ const riskDistributionBars = computed(() => {
               <b>{{ target.name }}</b>
             </span>
 
-            <span><span class="kind-tag">{{ targetKindLabel(target.kind) }}</span></span>
-            <span class="mono-cell">{{ target.detectedVersion ?? '—' }}</span>
+            <span class="kind-version-cell">
+              <span class="kind-tag">{{ targetKindLabel(target.kind) }}</span>
+              <span v-if="target.detectedVersion" class="version-inline">v{{ target.detectedVersion }}</span>
+            </span>
+
+            <span>
+              <template v-if="resultsByTarget[target.id] && effectiveForTarget(target.id)">
+                <div v-if="effectiveForTarget(target.id)!.total > 0" class="sev-mini-pills">
+                  <span v-if="effectiveForTarget(target.id)!.high > 0" class="sev-mini-pill high">{{ effectiveForTarget(target.id)!.high }}高</span>
+                  <span v-if="effectiveForTarget(target.id)!.medium > 0" class="sev-mini-pill medium">{{ effectiveForTarget(target.id)!.medium }}中</span>
+                  <span v-if="effectiveForTarget(target.id)!.low > 0" class="sev-mini-pill low">{{ effectiveForTarget(target.id)!.low }}低</span>
+                </div>
+                <span v-else-if="hasSubstantiveCoverageGap(resultsByTarget[target.id]!)" class="posture-badge medium">部分覆盖</span>
+                <span v-else-if="resultsByTarget[target.id]!.filesScanned === 0" class="mono-cell">—</span>
+                <span v-else class="posture-badge clean"><CheckCircle2 :size="11" />0 风险</span>
+              </template>
+              <span v-else class="mono-cell">—</span>
+            </span>
+
             <span class="mono-cell">
               <template v-if="resultsByTarget[target.id]">
-                {{ resultsByTarget[target.id]!.filesScanned }} 文件 · {{ resultsByTarget[target.id]!.durationMs }}ms<template v-if="hasSubstantiveCoverageGap(resultsByTarget[target.id]!)"> · 部分覆盖</template>
+                {{ resultsByTarget[target.id]!.filesScanned }} 文件 · {{ resultsByTarget[target.id]!.durationMs }}ms
               </template>
               <template v-else>—</template>
             </span>
 
-            <span class="row-actions-group">
+            <span class="row-actions-group" @click.stop>
               <template v-if="resultsByTarget[target.id]">
                 <button
                   :class="(effectiveForTarget(target.id)?.total ?? 0) > 0 ? 'primary-action compact-action' : 'row-action'"
@@ -358,7 +480,7 @@ const riskDistributionBars = computed(() => {
                 >
                   <Wrench v-if="(effectiveForTarget(target.id)?.total ?? 0) > 0" :size="13" />
                   <FileText v-else :size="13" />
-                  {{ (effectiveForTarget(target.id)?.total ?? 0) > 0 ? `去修复 (${effectiveForTarget(target.id)!.total})` : '查看产物' }}
+                  {{ (effectiveForTarget(target.id)?.total ?? 0) > 0 ? `去修复 (${effectiveForTarget(target.id)!.total})` : '查看报告' }}
                 </button>
                 <button class="row-action" type="button" :aria-label="`重新扫描 ${target.name}`" @click="emit('quick-scan', target.id)">
                   <ScanLine :size="13" />重扫
@@ -379,28 +501,28 @@ const riskDistributionBars = computed(() => {
       </section>
     </template>
 
-    <!-- Scan Policy Modal (consolidated from former HomeView) -->
+    <!-- Scan Settings Modal -->
     <div
       v-if="configOpen"
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="扫描增强策略设置"
+      aria-label="扫描设置"
       @click.self="emit('close-config')"
     >
       <div class="modal-card wide">
         <div class="modal-head">
-          <h2>扫描增强策略（可选开关）</h2>
+          <h2>高级扫描设置</h2>
           <button type="button" class="icon-ghost-btn" aria-label="关闭" @click="emit('close-config')"><X :size="16" /></button>
         </div>
-        <p class="modal-summary">核心静态规则默认离线全开；以下增强项默认关闭，按需开启后对下一次扫描生效。</p>
+        <p class="modal-summary">基础安全检测默认全部开启且完全离线运行；以下高级项默认关闭，按需开启后对后续扫描生效。</p>
 
         <div class="side-option-list">
           <label class="option-card">
             <Globe :size="18" />
             <div>
-              <b>OSV.dev 依赖漏洞（CVE）查询</b>
-              <span>联网核对 lockfile / requirements 第三方包漏洞（24h 本地缓存）</span>
+              <b>第三方依赖漏洞查询（需联网）</b>
+              <span>通过 OSV.dev 核对依赖包是否存在已知公开漏洞，结果本地缓存 24 小时</span>
             </div>
             <input
               type="checkbox"
@@ -412,8 +534,8 @@ const riskDistributionBars = computed(() => {
           <label class="option-card">
             <Cpu :size="18" />
             <div>
-              <b>本机 Ollama 离线语义复核</b>
-              <span>仅连接 127.0.0.1:11434 对高疑似提示注入做脱敏二次研判</span>
+              <b>本地 Ollama 语义复核</b>
+              <span>仅连接本机 127.0.0.1:11434，对疑似提示词注入告警进行脱敏复查以减少误报</span>
             </div>
             <input
               type="checkbox"
@@ -425,8 +547,8 @@ const riskDistributionBars = computed(() => {
           <label class="option-card">
             <Database :size="18" />
             <div>
-              <b>近期会话上下文抽样审查</b>
-              <span>按需扫描 sessions / conversations / history（最多 200 文件，输出脱敏）</span>
+              <b>近期会话记录抽样检查</b>
+              <span>按需抽样检查本地会话历史中的敏感信息泄露风险（最多 200 个文件，结果自动脱敏）</span>
             </div>
             <input
               type="checkbox"
@@ -438,8 +560,8 @@ const riskDistributionBars = computed(() => {
           <label class="option-card">
             <Network :size="18" />
             <div>
-              <b>MCP 宿主只读运行态核验</b>
-              <span>仅调用受控宿主只读 mcp list 命令核对实际加载服务，绝不启动 MCP 进程</span>
+              <b>MCP 实际加载状态核验</b>
+              <span>通过只读命令核对应用实际加载的 MCP 服务清单，不会启动任何第三方服务</span>
             </div>
             <input
               type="checkbox"
@@ -451,8 +573,8 @@ const riskDistributionBars = computed(() => {
           <label class="option-card">
             <FolderCog :size="18" />
             <div>
-              <b>已安装插件包体深度代码扫描</b>
-              <span>按需抽样扫描宿主 extensions/ 目录源码（最多 300 文件），检测凭据窃取与命令执行</span>
+              <b>已安装插件源码深度检查</b>
+              <span>抽样扫描本地插件目录中的代码文件（最多 300 个），识别窃取凭据或异常执行行为</span>
             </div>
             <input
               type="checkbox"
@@ -464,7 +586,7 @@ const riskDistributionBars = computed(() => {
         </div>
 
         <div class="modal-actions">
-          <button type="button" class="primary-action" @click="emit('close-config')">完成设置</button>
+          <button type="button" class="primary-action" @click="emit('close-config')">保存设置</button>
         </div>
       </div>
     </div>

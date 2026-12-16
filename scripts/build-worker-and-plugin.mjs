@@ -1,5 +1,6 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
@@ -55,5 +56,31 @@ await writeFile(
   JSON.stringify({ ...unsignedManifest, signature }, null, 2),
   'utf8',
 );
+
+// Bundle Tree-sitter WASM runtime & grammars into dist-worker/wasm/
+const wasmOutDir = path.join(repoRoot, 'dist-worker', 'wasm');
+await mkdir(wasmOutDir, { recursive: true });
+const runtimeWasmSrc = path.join(repoRoot, 'node_modules', 'web-tree-sitter', 'tree-sitter.wasm');
+if (existsSync(runtimeWasmSrc)) {
+  await copyFile(runtimeWasmSrc, path.join(wasmOutDir, 'tree-sitter.wasm'));
+}
+for (const lang of ['python', 'javascript', 'typescript', 'tsx', 'bash']) {
+  const vscodeSrc = path.join(repoRoot, 'node_modules', '@vscode', 'tree-sitter-wasm', 'wasm', `tree-sitter-${lang}.wasm`);
+  const fallbackSrc = path.join(repoRoot, 'node_modules', 'tree-sitter-wasms', 'out', `tree-sitter-${lang}.wasm`);
+  const grammarSrc = existsSync(vscodeSrc) ? vscodeSrc : fallbackSrc;
+  if (existsSync(grammarSrc)) {
+    await copyFile(grammarSrc, path.join(wasmOutDir, `tree-sitter-${lang}.wasm`));
+  }
+}
+
+// Bundle local offline ONNX prompt-injection model assets into dist-worker/models/prompt-injection-onnx/
+const modelSrcDir = path.join(repoRoot, 'models', 'prompt-injection-onnx');
+if (existsSync(modelSrcDir)) {
+  const modelOutDir = path.join(repoRoot, 'dist-worker', 'models', 'prompt-injection-onnx');
+  await mkdir(modelOutDir, { recursive: true });
+  for (const entry of await readdir(modelSrcDir)) {
+    await copyFile(path.join(modelSrcDir, entry), path.join(modelOutDir, entry));
+  }
+}
 
 console.log(`Signed built-in deep analyzer plugin (${entrypointSha256.slice(0, 16)}…).`);

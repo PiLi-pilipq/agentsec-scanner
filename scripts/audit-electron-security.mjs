@@ -17,7 +17,7 @@ const required = [
   [html.includes('Content-Security-Policy'), 'renderer must define a CSP'],
   [packageJson.type !== 'module' || packageJson.main.endsWith('.cjs'), 'packaged CommonJS main must not be loaded as ESM'],
   [!rendererConfig.includes('outDir:'), 'Forge must control the renderer output directory'],
-  [workerConfig.includes("noExternal: ['zod']"), 'worker runtime dependencies must be bundled into the sidecar'],
+  [/noExternal:\s*\[[^\]]*'zod'/.test(workerConfig), 'worker runtime dependencies must be bundled into the sidecar'],
 ];
 
 const failures = required.filter(([passed]) => !passed).map(([, message]) => message);

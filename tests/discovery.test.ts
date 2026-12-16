@@ -118,4 +118,17 @@ describe('agent adapter discovery', () => {
     expect(projectTarget?.summary.name).toContain('项目 ·');
     expect(targets.some((t) => t.rootPath.endsWith('plain-library'))).toBe(false);
   });
+
+  it('does not auto-import arbitrary project workspaces when AGENTSEC_PROJECT_ROOTS is unset', async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), 'agentsec-no-auto-proj-'));
+    temporaryDirectories.push(parent);
+    const hostDir = path.join(parent, '.cursor');
+    await mkdir(hostDir, { recursive: true });
+
+    process.env.AGENTSEC_SCAN_ROOT = hostDir;
+    delete process.env.AGENTSEC_PROJECT_ROOTS;
+
+    const targets = await discoverTargets();
+    expect(targets.some((t) => t.summary.adapterId === 'project-workspace')).toBe(false);
+  });
 });

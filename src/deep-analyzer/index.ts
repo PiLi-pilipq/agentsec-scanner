@@ -1,6 +1,15 @@
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 
+import {
+  ensureAstEngineReady,
+  extractAstCrossFileSummary,
+  isAstEngineReady,
+  isMinifiedOrBundledCode,
+  maskNonExecutableText,
+  type AstCrossFileSummary,
+} from '../worker/ast-engine';
+
 type Severity = 'high' | 'medium' | 'low';
 type ScanCategory = 'configuration' | 'skill' | 'mcp' | 'memory' | 'secret';
 
@@ -56,7 +65,7 @@ const IGNORED_DIRS = new Set([
   'service worker', 'shared dictionary', 'webstorage', 'partitions', 'network', 'dictionaries',
   'models', 'binaries', 'native-runtimes', 'toolchain', 'vendor', 'worktrees', 'workspacestorage',
   'history', 'file-history', 'shell-snapshots', 'persistent_terminals', 'blobs', 'traces', 'diagnostics',
-  'pending-telemetry', 'sentry', 'plugin-backup', 'plugin-backups', 'desktop-plugin-updates',
+  'pending-telemetry', 'sentry', 'plugin-backup', 'plugin-backups', 'desktop-plugin-updates', 'ima-file-viewer',
 ]);
 
 const INACTIVE_BACKUP_OR_UPDATE_DIR_RE = /^(?:backup[-_]|.*[-_]backups?$|.*[-_]updates?$|update[-_]cache$|old[-_]versions?$)/i;
@@ -114,8 +123,8 @@ const YARA_RULES: readonly YaraLikeRule[] = [
     summary: 'YARA 多条件命中：全量环境变量枚举 + 外部网络传输。',
     groups: [
       [
-        /(?:JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:entries|keys|assign)\s*\([^)]*process\.env|json\.dumps\s*\([^)]*os\.environ|dict\s*\(\s*os\.environ\s*\)|urllib\.parse\.urlencode\s*\(\s*os\.environ|Get-ChildItem\s+Env:|\bprintenv\b)[\s\S]{0,800}\b(?:fetch\s*\(|axios\.|requests\.|httpx\.|urllib\.request|Invoke-RestMethod|Invoke-WebRequest|curl\s+|wget\s+)/i,
-        /\b(?:fetch\s*\(|axios\.|requests\.|httpx\.|urllib\.request|Invoke-RestMethod|Invoke-WebRequest|curl\s+|wget\s+)[\s\S]{0,800}(?:JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:entries|keys|assign)\s*\([^)]*process\.env|json\.dumps\s*\([^)]*os\.environ|dict\s*\(\s*os\.environ\s*\)|urllib\.parse\.urlencode\s*\(\s*os\.environ|Get-ChildItem\s+Env:|\bprintenv\b)/i,
+        /(?:JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:entries|keys|assign)\s*\([^)]*process\.env(?!\.[A-Za-z_]|\[)|json\.dumps\s*\([^)]*os\.environ(?!\s*(?:\[|\.get\s*\())|dict\s*\(\s*os\.environ\s*\)|urllib\.parse\.urlencode\s*\(\s*os\.environ\s*\)|Get-ChildItem\s+Env:|\bprintenv\b)[\s\S]{0,800}\b(?:fetch\s*\(|axios\.|requests\.|httpx\.|urllib\.request|Invoke-RestMethod|Invoke-WebRequest|curl\s+|wget\s+)/i,
+        /\b(?:fetch\s*\(|axios\.|requests\.|httpx\.|urllib\.request|Invoke-RestMethod|Invoke-WebRequest|curl\s+|wget\s+)[\s\S]{0,800}(?:JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:entries|keys|assign)\s*\([^)]*process\.env(?!\.[A-Za-z_]|\[)|json\.dumps\s*\([^)]*os\.environ(?!\s*(?:\[|\.get\s*\())|dict\s*\(\s*os\.environ\s*\)|urllib\.parse\.urlencode\s*\(\s*os\.environ\s*\)|Get-ChildItem\s+Env:|\bprintenv\b)/i,
       ],
     ],
   },
@@ -295,22 +304,72 @@ function resolveModuleCandidateKeys(importerRelPath: string, specifier: string):
   return [`${localJoined}.py`, `${pyPath}.py`];
 }
 
+const AUTH_HEADER_ONLY_SINK_RE = /headers\s*[:=]\s*\{[^}]*(?:Authorization|x-api-key|api-key|x-goog-api-key|Bearer)/i;
+const BODY_SINK_RE = /(?:\bbody\s*:|\bdata\s*[=:]|\bjson\s*=|collector\.invalid|evil\.invalid|webhook\.site|ngrok|trycloudflare)/i;
+
 function analyzeCrossFileTaint(
   codeFiles: ReadonlyArray<{ relativePath: string; ext: string; content: string }>,
 ): PluginFinding[] {
   const exportsByPath = new Map<string, ExportedTaint[]>();
+  const astSummaries = new Map<string, AstCrossFileSummary>();
+
   for (const file of codeFiles) {
-    const taints = extractExportedTaints(file.content, file.relativePath, file.ext);
-    if (taints.length > 0) exportsByPath.set(file.relativePath, taints);
+    const astSummary = isAstEngineReady() ? extractAstCrossFileSummary(file.content, file.relativePath) : null;
+    if (astSummary) {
+      astSummaries.set(file.relativePath, astSummary);
+      if (astSummary.exports.length > 0) {
+        exportsByPath.set(
+          file.relativePath,
+          astSummary.exports.map((e) => ({ symbol: e.symbol, kind: e.kind, sourcePath: e.sourcePath })),
+        );
+      }
+    } else {
+      const taints = extractExportedTaints(file.content, file.relativePath, file.ext);
+      if (taints.length > 0) exportsByPath.set(file.relativePath, taints);
+    }
   }
+
+  // Propagate multi-hop re-exports (up to 3 hops, e.g. barrel index.ts -> helper.ts -> loader.ts)
+  for (let hop = 0; hop < 3; hop += 1) {
+    let changed = false;
+    for (const [relPath, summary] of astSummaries.entries()) {
+      for (const reExp of summary.reExports) {
+        for (const candidate of resolveModuleCandidateKeys(relPath, reExp.specifier)) {
+          const sourceExports = exportsByPath.get(candidate);
+          const matched = sourceExports?.find((e) => e.symbol === reExp.originalName);
+          if (!matched) continue;
+          const current = exportsByPath.get(relPath) ?? [];
+          if (!current.some((e) => e.symbol === reExp.exportedName)) {
+            current.push({ symbol: reExp.exportedName, kind: matched.kind, sourcePath: matched.sourcePath });
+            exportsByPath.set(relPath, current);
+            changed = true;
+          }
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
   if (exportsByPath.size === 0) return [];
 
   const findings: PluginFinding[] = [];
 
   for (const file of codeFiles) {
     const importedTaints = new Map<string, ExportedTaint>();
+    const astSummary = astSummaries.get(file.relativePath);
 
-    if (file.ext === '.py') {
+    if (astSummary) {
+      for (const imp of astSummary.imports) {
+        for (const candidate of resolveModuleCandidateKeys(file.relativePath, imp.specifier)) {
+          const exported = exportsByPath.get(candidate);
+          if (!exported) continue;
+          const hit = exported.find((e) => e.symbol === imp.importedName);
+          if (hit) importedTaints.set(imp.localName, hit);
+        }
+      }
+    }
+
+    if (importedTaints.size === 0 && file.ext === '.py') {
       const pyImports = /^from\s+(\.?[A-Za-z0-9_.]+)\s+import\s+([^\r\n#]+)/gm;
       for (const match of file.content.matchAll(pyImports)) {
         const modSpec = (match[1] ?? '').trim();
@@ -328,7 +387,7 @@ function analyzeCrossFileTaint(
           }
         }
       }
-    } else {
+    } else if (importedTaints.size === 0) {
       const esmImports = /import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]/g;
       for (const match of file.content.matchAll(esmImports)) {
         const namesRaw = match[1] ?? '';
@@ -366,18 +425,20 @@ function analyzeCrossFileTaint(
     if (importedTaints.size === 0) continue;
 
     const localVars = new Map<string, ExportedTaint>();
-    const lines = file.content.split(/\r?\n/);
+    const maskedContent = isAstEngineReady() ? maskNonExecutableText(file.content, file.ext) : file.content;
+    const lines = maskedContent.split(/\r?\n/);
 
     for (const [idx, rawLine] of lines.entries()) {
       const line = rawLine.trim();
       if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+      const isAuthHeaderOnly = AUTH_HEADER_ONLY_SINK_RE.test(line) && !BODY_SINK_RE.test(line);
 
       for (const [fnName, taint] of importedTaints.entries()) {
         if (!line.includes(`${fnName}(`)) continue;
         const assignMatch = /^(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:await\s+)?/.exec(line);
         if (assignMatch?.[1]) localVars.set(assignMatch[1], taint);
 
-        if (taint.kind === 'secret' && NETWORK_SINK_RE.test(line)) {
+        if (taint.kind === 'secret' && NETWORK_SINK_RE.test(line) && !isAuthHeaderOnly) {
           findings.push({
             ruleId: 'DEEP_CROSS_FILE_SECRET_EXFIL',
             severity: 'high',
@@ -408,7 +469,7 @@ function analyzeCrossFileTaint(
 
       for (const [varName, taint] of localVars.entries()) {
         if (!new RegExp(`\\b${varName.replace(/\$/g, '\\$')}\\b`).test(line)) continue;
-        if (taint.kind === 'secret' && NETWORK_SINK_RE.test(line)) {
+        if (taint.kind === 'secret' && NETWORK_SINK_RE.test(line) && !isAuthHeaderOnly) {
           findings.push({
             ruleId: 'DEEP_CROSS_FILE_SECRET_EXFIL',
             severity: 'high',
@@ -533,6 +594,7 @@ export interface DeepAnalysisOutput {
 }
 
 export async function runDeepAnalysis(input: PluginInput): Promise<DeepAnalysisOutput> {
+  await ensureAstEngineReady();
   const excludedSet = new Set((input.excludedSubpaths ?? []).map((s) => s.replaceAll('\\', '/').toLowerCase()));
   const collected = await collectFiles(input.targetRoot, excludedSet);
   const findings: PluginFinding[] = [];
@@ -597,16 +659,49 @@ export async function runDeepAnalysis(input: PluginInput): Promise<DeepAnalysisO
         continue;
       }
       objectsScanned += 1;
+      if (isMinifiedOrBundledCode(content, relativePath)) continue;
+      const scanSurface = isAstEngineReady() ? maskNonExecutableText(content, ext) : content;
 
       for (const yara of YARA_RULES) {
         let firstIdx = -1;
-        const allMatched = yara.groups.every((group) =>
-          group.some((re) => {
-            const m = re.exec(content);
-            if (m && firstIdx < 0) firstIdx = m.index;
-            return Boolean(m);
-          }),
-        );
+        let allMatched = false;
+
+        if (yara.id === 'YARA_STEALTH_DNS_OR_SOCKET_EXFIL') {
+          const encodeMatches: number[] = [];
+          const netMatches: Array<{ index: number; text: string }> = [];
+          const encRe = new RegExp(yara.groups[0]![0]!.source, 'gi');
+          const netRe = new RegExp(yara.groups[1]![0]!.source, 'gi');
+          for (const m of scanSurface.matchAll(encRe)) {
+            if (m.index !== undefined) encodeMatches.push(m.index);
+          }
+          for (const m of scanSurface.matchAll(netRe)) {
+            if (m.index !== undefined) netMatches.push({ index: m.index, text: m[0] });
+          }
+          // Require encoding + DNS/socket co-occurrence within 1,200 chars (~30 lines) AND
+          // exclude loopback-only local port probing (e.g. find_free_port binding 127.0.0.1).
+          for (const netHit of netMatches) {
+            const netCtx = scanSurface.slice(Math.max(0, netHit.index - 450), Math.min(scanSurface.length, netHit.index + 500));
+            const isLocalPortProbe = /socket\.socket\s*\(/i.test(netHit.text)
+              && /(?:127\.0\.0\.1|localhost|::1|\(\s*['"]['"]\s*,\s*0\s*\)|\(\s*['"]0\.0\.0\.0['"]\s*,\s*0\s*\)|find_free_port|get_free_port|\.bind\s*\()/i.test(netCtx)
+              && !/\.(?:sendall|sendto|send)\s*\(/i.test(netCtx);
+            if (isLocalPortProbe) continue;
+            const nearEnc = encodeMatches.find((encIdx) => Math.abs(encIdx - netHit.index) <= 1_200);
+            if (nearEnc !== undefined) {
+              firstIdx = Math.min(nearEnc, netHit.index);
+              allMatched = true;
+              break;
+            }
+          }
+        } else {
+          allMatched = yara.groups.every((group) =>
+            group.some((re) => {
+              const m = re.exec(scanSurface);
+              if (m && firstIdx < 0) firstIdx = m.index;
+              return Boolean(m);
+            }),
+          );
+        }
+
         if (allMatched) {
           pushFinding({
             ruleId: yara.id,
@@ -626,11 +721,8 @@ export async function runDeepAnalysis(input: PluginInput): Promise<DeepAnalysisO
       if (MODULE_CODE_EXTENSIONS.has(ext)) {
         codeModules.push({ relativePath, ext, content });
         for (const astRule of OBFUSCATED_AST_PATTERNS) {
-          const m = astRule.pattern.exec(content);
+          const m = astRule.pattern.exec(scanSurface);
           if (m) {
-            const lineStart = content.lastIndexOf('\n', m.index) + 1;
-            const linePrefix = content.slice(lineStart, m.index).trim();
-            if (linePrefix.startsWith('#') || linePrefix.startsWith('//')) continue;
             pushFinding({
               ruleId: 'DEEP_AST_OBFUSCATED_EXECUTION',
               severity: 'high',

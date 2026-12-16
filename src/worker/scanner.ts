@@ -39,9 +39,14 @@ import {
   resolveEffectiveAgentPermissions,
   type HostDefaultPolicy,
 } from './asset-inventory';
+import {
+  analyzeCodeAstPrecision,
+  ensureAstEngineReady,
+} from './ast-engine';
 import type { InternalTarget } from './discovery';
 import { runOptionalDeepPlugin } from './deep-plugin';
 import { runLocalOllamaSemanticReview } from './ollama-judge';
+import { runOnnxSemanticGuard } from './onnx-semantic-guard';
 import {
   analyzeObservedMcpTools,
   extractObservedMcpFromSnapshot,
@@ -152,7 +157,7 @@ const IGNORED_DIRECTORIES = new Set([
   'file-history', 'shell-snapshots', 'persistent_terminals', 'blobs', 'traces', 'diagnostics',
   'pending-telemetry', 'sentry', 'browser', 'node_repl', 'visualizations', 'process_manager',
   'mcp-oauth-locks', 'thread-writer-locks', 'project-metadata-locks',
-  'plugin-backup', 'plugin-backups', 'desktop-plugin-updates',
+  'plugin-backup', 'plugin-backups', 'desktop-plugin-updates', 'ima-file-viewer',
 ]);
 
 const HIGH_PRIORITY_DIRECTORIES = new Set([
@@ -551,6 +556,8 @@ const lineSelector = (content: string, index: number): string => `line:${content
 
 const SESSION_PROMPT_INJECTION_RULE_PREFIX = 'PROMPT_INJECTION_';
 
+const OFFICIAL_DOC_INSTALLER_HTTPS_RE = /\bhttps:\/\/(?:hf\.co|huggingface\.co|cloudcache\.volccdn\.com|sh\.rustup\.rs|astral\.sh|bun\.sh|deno\.land|brew\.sh|get\.docker\.com|claude\.ai|ollama\.com|cursor\.com|get\.pnpm\.io|cli\.github\.com|raw\.githubusercontent\.com\/(?:Homebrew|nvm-sh|ohmyzsh|google-gemini))\//i;
+
 const textRuleFindings = (
   content: string,
   relativePath: string,
@@ -560,16 +567,19 @@ const textRuleFindings = (
   options?: {
     forceMatchAllowedScopes?: boolean;
     includeRuleIds?: (rule: TextRule) => boolean;
+    excludeRuleIds?: ReadonlySet<string>;
   },
 ): FindingDraft[] => {
   const findings: FindingDraft[] = [];
   const ext = path.posix.extname(relativePath).toLowerCase();
   const isCodeFile = EXECUTABLE_CODE_EXTENSIONS.has(ext);
+  const isMarkdownDoc = ext === '.md' || ext === '.markdown';
   const isExampleFile = EXAMPLE_OR_TEMPLATE_FILE_RE.test(relativePath);
   const isTestOrEval = TEST_OR_EVAL_PATH_RE.test(relativePath);
   const isReferenceDoc = REFERENCE_DOC_PATH_RE.test(relativePath);
 
   for (const rule of rules) {
+    if (options?.excludeRuleIds?.has(rule.id)) continue;
     const explicitlyIncluded = options?.includeRuleIds?.(rule) ?? false;
     if (!explicitlyIncluded) {
       if (allowedScopes && !allowedScopes.has(rule.scope)) continue;
@@ -582,16 +592,35 @@ const textRuleFindings = (
     if (path.posix.basename(relativePath).toLowerCase() === 'requirements.txt' && rule.id === 'COMMAND_SYSTEM_MODIFICATION') continue;
     const match = firstRuleMatch(content, rule);
     if (!match) continue;
+
+    let severity: Severity = rule.severity;
+    let title = rule.title;
+    let explanation = rule.explanation;
+    let summary = rule.evidence;
+
+    if (rule.id === 'COMMAND_DOWNLOAD_AND_EXECUTE' && isMarkdownDoc && OFFICIAL_DOC_INSTALLER_HTTPS_RE.test(match[0])) {
+      severity = 'medium';
+      title = '扩展文档包含官方 CLI 一键安装命令';
+      explanation = '文档引用了官方 HTTPS 一键安装脚本（curl/wget | sh），建议优先核验校验摘要或改用受控包管理器安装。';
+      summary = '检测到文档内的官方 CLI 远程安装命令（已按文档场景降级为中危提醒）。';
+    } else if (
+      rule.id === 'SUPPLY_CHAIN_UNPINNED_REMOTE_EXEC'
+      && /^npx\s+(?:-y|--yes)\s+[^\s]+@latest$/i.test(match[0].trim())
+    ) {
+      severity = 'medium';
+      summary = '检测到使用 npx -y @latest 动态拉取未锁定版本的远程工具包。';
+    }
+
     findings.push({
       ruleId: rule.id,
-      severity: rule.severity,
+      severity,
       category: rule.category,
-      title: rule.title,
-      explanation: rule.explanation,
+      title,
+      explanation,
       recommendation: rule.recommendation,
       relativePath,
       selector: lineSelector(content, match.index),
-      summary: rule.evidence,
+      summary,
       fixability: 'manual',
     });
   }
@@ -1531,6 +1560,7 @@ export async function scanTarget(
     tracker('mcp-structured', 'MCP 配置检查'),
     tracker('mcp-runtime-reconcile', 'MCP 声明与运行快照对账'),
     tracker('skill-signature', '技能静态规则'),
+    tracker('ast-semantic-precision', '多语言 AST 语法与误报消歧'),
     tracker('source-dataflow', '源码数据流检查'),
     tracker('skill-metadata', '技能来源与权限'),
     tracker('skill-least-privilege', '最小权限偏差检查'),
@@ -1549,8 +1579,14 @@ export async function scanTarget(
     tracker('archive-structure', '归档结构检查'),
     tracker('binary-magic', '二进制类型检查'),
     tracker('deep-yara-ast', 'YARA、AST 与数据流深度分析'),
+    tracker('onnx-semantic-guard', '本地离线 ONNX 语义复核'),
     tracker('ollama-semantic-review', '本机 Ollama 语义复核'),
   ];
+  await ensureAstEngineReady();
+  const astPrecisionAnalyzer = analyzers.find((entry) => entry.id === 'ast-semantic-precision')!;
+  let totalAuthHeaderCleared = 0;
+  let totalSafeCallsCleared = 0;
+  let totalObfuscatedDecoded = 0;
   const deep = analyzers.find((entry) => entry.id === 'deep-yara-ast')!;
   deep.status = 'skipped';
   const sessionAnalyzer = analyzers.find((entry) => entry.id === 'session-context-audit')!;
@@ -1615,6 +1651,7 @@ export async function scanTarget(
       }
       sessionAnalyzer.objectsScanned += 1;
       filesScanned += 1;
+      const beforeSessionFindings = findings.length;
       addDrafts(
         textRuleFindings(
           sessionText,
@@ -1632,6 +1669,9 @@ export async function scanTarget(
         analyzers,
         sessionAnalyzer.id,
       );
+      if (findings.length > beforeSessionFindings && sessionText.length <= 65_536) {
+        snippetsByPath.set(relativePath, sessionText);
+      }
       continue;
     }
 
@@ -1660,20 +1700,34 @@ export async function scanTarget(
       if (['package.json', 'package-lock.json', 'requirements.txt', 'pyproject.toml'].includes(path.basename(filePath).toLowerCase())) {
         manifestContents.push({ relativePath, content: extText });
       }
+      const extAst = analyzeCodeAstPrecision(extText, relativePath);
+      if (extAst.usedAst) {
+        astPrecisionAnalyzer.objectsDiscovered += 1;
+        astPrecisionAnalyzer.objectsScanned += 1;
+        totalAuthHeaderCleared += extAst.stats.authHeaderCallsRecognized;
+        totalSafeCallsCleared += extAst.stats.safeCallsCleared;
+        totalObfuscatedDecoded += extAst.stats.obfuscatedDecoded;
+      }
       addDrafts(
         textRuleFindings(
-          extText,
+          extAst.maskedSource,
           relativePath,
           skillRoots,
           activeRulePack.rules,
           new Set<RuleScope>(['skill', 'any']),
-          { forceMatchAllowedScopes: true },
+          {
+            forceMatchAllowedScopes: true,
+            ...(extAst.usedAst ? { excludeRuleIds: extAst.authoritativeRules } : {}),
+          },
         ),
         findings,
         seen,
         analyzers,
         extCodeAnalyzer.id,
       );
+      if (extAst.findings.length > 0) {
+        addDrafts(extAst.findings, findings, seen, analyzers, astPrecisionAnalyzer.id);
+      }
       if (SOURCE_DATAFLOW_EXTENSIONS.has(extension)) {
         addDrafts(
           analyzeSourceDataflow(extText, relativePath),
@@ -1844,7 +1898,33 @@ export async function scanTarget(
         const analyzer = analyzers.find((entry) => entry.id === 'skill-signature')!;
         analyzer.objectsDiscovered += 1;
         analyzer.objectsScanned += 1;
-        addDrafts(textRuleFindings(content, relativePath, skillRoots, activeRulePack.rules, new Set<RuleScope>(['skill'])), findings, seen, analyzers, analyzer.id);
+        const skillAst = !isTestOrEvalFile && EXECUTABLE_CODE_EXTENSIONS.has(extension)
+          ? analyzeCodeAstPrecision(content, relativePath)
+          : null;
+        if (skillAst?.usedAst) {
+          astPrecisionAnalyzer.objectsDiscovered += 1;
+          astPrecisionAnalyzer.objectsScanned += 1;
+          totalAuthHeaderCleared += skillAst.stats.authHeaderCallsRecognized;
+          totalSafeCallsCleared += skillAst.stats.safeCallsCleared;
+          totalObfuscatedDecoded += skillAst.stats.obfuscatedDecoded;
+        }
+        addDrafts(
+          textRuleFindings(
+            skillAst?.usedAst ? skillAst.maskedSource : content,
+            relativePath,
+            skillRoots,
+            activeRulePack.rules,
+            new Set<RuleScope>(['skill']),
+            skillAst?.usedAst ? { excludeRuleIds: skillAst.authoritativeRules } : undefined,
+          ),
+          findings,
+          seen,
+          analyzers,
+          analyzer.id,
+        );
+        if (skillAst && skillAst.findings.length > 0) {
+          addDrafts(skillAst.findings, findings, seen, analyzers, astPrecisionAnalyzer.id);
+        }
         const dataflowAnalyzer = analyzers.find((entry) => entry.id === 'source-dataflow')!;
         if (!isTestOrEvalFile && SOURCE_DATAFLOW_EXTENSIONS.has(extension)) {
           dataflowAnalyzer.objectsDiscovered += 1;
@@ -2030,7 +2110,7 @@ export async function scanTarget(
   const allRelPaths = inventory.items.map((item) => item.relativePath);
   supplyChainStaticAnalyzer.objectsDiscovered = manifestContents.length + allRelPaths.filter((p) => /\.(?:pyc|pyo|pyd|wasm)$/i.test(p)).length;
   supplyChainStaticAnalyzer.objectsScanned = supplyChainStaticAnalyzer.objectsDiscovered;
-  addDrafts(analyzeSupplyChainArtifacts(allRelPaths, manifestContents), findings, seen, analyzers, supplyChainStaticAnalyzer.id);
+  addDrafts(analyzeSupplyChainArtifacts(allRelPaths, manifestContents, skillRoots), findings, seen, analyzers, supplyChainStaticAnalyzer.id);
 
   for (const [skillRoot, digests] of skillFileDigests.entries()) {
     pinningArtifacts.push({
@@ -2131,6 +2211,36 @@ export async function scanTarget(
     analyzers,
     toxicAnalyzer.id,
   );
+
+  if (totalAuthHeaderCleared > 0 || totalSafeCallsCleared > 0 || totalObfuscatedDecoded > 0) {
+    const parts: string[] = [];
+    if (totalAuthHeaderCleared > 0) parts.push(`识别并放行 ${totalAuthHeaderCleared} 处标准 API 鉴权调用`);
+    if (totalSafeCallsCleared > 0) parts.push(`排除 ${totalSafeCallsCleared} 处安全系统/路径调用误报`);
+    if (totalObfuscatedDecoded > 0) parts.push(`常量折叠还原 ${totalObfuscatedDecoded} 处混淆执行`);
+    astPrecisionAnalyzer.reasons.add(`AST 语义分析：${parts.join('，')}`);
+  }
+
+  emit({ type: 'scan-progress', scanId, phase: 'finalizing', percent: 94, message: '正在执行本地离线 ONNX 语义复核与误报过滤' });
+  const onnxAnalyzer = analyzers.find((entry) => entry.id === 'onnx-semantic-guard')!;
+  const onnxOutcome = await runOnnxSemanticGuard(findings, snippetsByPath);
+  onnxAnalyzer.status = onnxOutcome.status;
+  onnxAnalyzer.objectsDiscovered = onnxOutcome.objectsDiscovered;
+  onnxAnalyzer.objectsScanned = onnxOutcome.objectsScanned;
+  if (onnxOutcome.reason) onnxAnalyzer.reasons.add(onnxOutcome.reason);
+  if (onnxOutcome.suppressedFindingIds.size > 0) {
+    for (let i = findings.length - 1; i >= 0; i -= 1) {
+      const f = findings[i]!;
+      if (onnxOutcome.suppressedFindingIds.has(f.id)) {
+        const owner = analyzers.find((a) => a.id === f.analyzerId);
+        if (owner && owner.findings > 0) owner.findings -= 1;
+        findings.splice(i, 1);
+      }
+    }
+  }
+  for (const finding of findings) {
+    const review = onnxOutcome.reviews.get(finding.id);
+    if (review) finding.llmReview = review;
+  }
 
   if (options.enableOllamaReview) {
     emit({ type: 'scan-progress', scanId, phase: 'finalizing', percent: 95, message: '正在调用本机 Ollama 进行语义复核' });

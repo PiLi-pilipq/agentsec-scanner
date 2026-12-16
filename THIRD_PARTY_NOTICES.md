@@ -10,3 +10,7 @@ AgentSec Scanner incorporates clean-room TypeScript static rule designs, securit
    - Trust-on-first-scan baseline hash pinning (Rug-Pull / silent drift detection) and cross-component Toxic Flow (untrusted external ingestion + unattended high-privilege sink) correlation model.
 4. **highflame-ai/ramparts & eltociear/skill-audit-mcp** (Apache License 2.0 / MIT)
    - Alignment with OWASP MCP Top 10 and OWASP SKILL / Agentic Top 10 standard identifiers.
+5. **Tree-sitter (`web-tree-sitter` & `@vscode/tree-sitter-wasm`)** (MIT License)
+   - Multi-language WebAssembly AST parsing for Python, JavaScript, TypeScript, TSX, and Bash static precision analysis.
+6. **ONNX Runtime (`onnxruntime-node`) & `testsavantai/prompt-injection-defender-small-v0-onnx`** (MIT / Apache License 2.0)
+   - Optional built-in offline local ONNX prompt-injection semantic classifier.

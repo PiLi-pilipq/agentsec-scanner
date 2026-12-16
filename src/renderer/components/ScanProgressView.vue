@@ -11,11 +11,11 @@ defineProps<{
 const emit = defineEmits<{ cancel: [] }>();
 
 const stages = [
-  { label: '范围清点', detail: '优先级 BFS 遍历、资产过滤与依赖清单提取', icon: FolderSearch, threshold: 15 },
-  { label: '配置与权限', detail: 'TOML/JSONC 语义、沙箱与免审批策略检查', icon: Settings2, threshold: 40 },
-  { label: 'Skill 与数据流', detail: '提示注入、Unicode 隐写、最小权限偏差与污点流', icon: Cpu, threshold: 68 },
-  { label: 'MCP 与记忆库', detail: 'MCP 工具投毒、Rug-Pull 漂移与 SQLite 只读检查', icon: Network, threshold: 88 },
-  { label: '深度插件与关联', detail: 'Ed25519 签名 YARA / 跨文件 AST 与毒性攻击链关联', icon: FileCheck2, threshold: 100 },
+  { label: '目录与文件清点', detail: '扫描相关目录、识别配置文件与依赖清单', icon: FolderSearch, threshold: 15 },
+  { label: '配置与权限检查', detail: '审查沙箱设置、命令执行权限与自动审批策略', icon: Settings2, threshold: 40 },
+  { label: '技能与脚本审计', detail: '检测隐藏注入字符、越权行为与敏感数据流向', icon: Cpu, threshold: 68 },
+  { label: 'MCP 与记忆库核验', detail: '核查 MCP 服务配置、完整性变更与本地存储风险', icon: Network, threshold: 88 },
+  { label: '深度行为分析', detail: '执行多维度特征匹配、跨文件关联与风险汇总', icon: FileCheck2, threshold: 100 },
 ];
 
 const stageState = (percent: number, index: number): 'done' | 'active' | 'pending' => {
@@ -31,13 +31,13 @@ const stageState = (percent: number, index: number): 'done' | 'active' | 'pendin
   <section class="scan-view">
     <header class="page-header">
       <div>
-        <h1>{{ batch?.active ? '正在执行全机批量体检' : '正在执行静态与深度扫描' }}</h1>
+        <h1>{{ batch?.active ? '正在批量扫描本机应用' : '正在进行本地安全扫描' }}</h1>
         <p>
           <template v-if="batch?.active">
             当前进度 {{ batch.currentIndex }} / {{ batch.total }} · {{ batch.currentTargetName || target?.name || '智能体' }}
           </template>
           <template v-else>
-            {{ target?.name ?? '智能体' }} · 21 项分析引擎并行流水线
+            {{ target?.name ?? '智能体' }} · 正在执行全面安全检查
           </template>
         </p>
       </div>
@@ -50,9 +50,9 @@ const stageState = (percent: number, index: number): 'done' | 'active' | 'pendin
     <div class="scan-summary">
       <div class="progress-number"><span>总体进度</span><p><b>{{ progress.percent }}</b><small>%</small></p></div>
       <div class="progress-status">
-        <span>当前执行阶段</span>
+        <span>当前步骤</span>
         <b>{{ progress.message }}</b>
-        <small>独立 Sidecar Worker 只读分析中，不会中断正在使用的智能体。</small>
+        <small>本地只读分析中，不会中断您正在使用的 AI 应用。</small>
       </div>
     </div>
 
@@ -61,7 +61,7 @@ const stageState = (percent: number, index: number): 'done' | 'active' | 'pendin
     </div>
 
     <div class="scan-task-panel">
-      <div class="scan-task-head"><span>流水线阶段</span><span>核心检查能力</span><span>状态</span></div>
+      <div class="scan-task-head"><span>检测阶段</span><span>检查内容</span><span>状态</span></div>
       <div v-for="(stage, index) in stages" :key="stage.label" class="scan-task-row" :class="stageState(progress.percent, index)">
         <span class="task-name"><component :is="stage.icon" :size="17" /><b>{{ stage.label }}</b></span>
         <span>{{ stage.detail }}</span>
@@ -74,13 +74,40 @@ const stageState = (percent: number, index: number): 'done' | 'active' | 'pendin
       </div>
     </div>
 
+    <div v-if="batch?.active && batch.items.length > 1" class="batch-queue-panel" aria-label="批量扫描任务队列">
+      <div class="batch-queue-head">
+        <b>批量扫描队列</b>
+        <span>已完成 {{ batch.items.filter((i) => i.status === 'done').length }} / {{ batch.items.length }}</span>
+      </div>
+      <div class="batch-queue-grid">
+        <div
+          v-for="item in batch.items"
+          :key="item.targetId"
+          class="batch-queue-item"
+          :class="item.status"
+        >
+          <span class="batch-queue-name">
+            <CheckCircle2 v-if="item.status === 'done'" :size="14" style="color: var(--success); flex-shrink: 0;" />
+            <span v-else-if="item.status === 'scanning'" class="status-dot busy" />
+            <Clock3 v-else :size="13" style="color: var(--subtle); flex-shrink: 0;" />
+            <span>{{ item.targetName }}</span>
+          </span>
+          <span v-if="item.status === 'done'" class="posture-badge" :class="(item.highCount ?? 0) > 0 ? 'high' : (item.totalCount ?? 0) > 0 ? 'medium' : 'clean'">
+            {{ (item.highCount ?? 0) > 0 ? `${item.highCount}高` : (item.totalCount ?? 0) > 0 ? `${item.totalCount}项` : '安全' }}
+          </span>
+          <span v-else-if="item.status === 'scanning'" class="mono-cell" style="color: var(--cyan);">扫描中</span>
+          <span v-else class="mono-cell">排队</span>
+        </div>
+      </div>
+    </div>
+
     <div class="local-lock">
       <LockKeyhole :size="17" />
       <span>
-        <b>本地隔离只读执行 · 零密钥落盘</b>
-        <small>Ed25519 验签深度插件在受限子进程运行；发现的任何凭据仅返回脱敏摘要与行号。</small>
+        <b>本地只读扫描 · 隐私零上传</b>
+        <small>所有检测均在本机完成，涉及敏感凭据的内容仅展示脱敏片段与位置信息。</small>
       </span>
-      <span class="lock-badge"><Database :size="13" />SQLite 只读</span>
+      <span class="lock-badge"><Database :size="13" />本地只读</span>
     </div>
   </section>
 </template>

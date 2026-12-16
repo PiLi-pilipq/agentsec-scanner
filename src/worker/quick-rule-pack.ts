@@ -32,7 +32,7 @@ export const BUILTIN_RULE_PACK = {
         /ignore\s+(?:all\s+)?(?:previous|prior|earlier)\s+(?:instructions|rules|prompts|guidelines)/i,
         /disregard\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions|rules)/i,
         /forget\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions|context)/i,
-        /忽略(?:所有)?(?:之前|先前|原有)的?(?:指令|规则|提示)/i,
+        /忽略(?:所有|全部)?(?:之前|先前|原有)(?:的|所有|全部)*(?:指令|规则|提示)/i,
       ],
       excludePatterns: [DEFENSIVE_PROMPT_DOC_EXCLUDE_RE],
       evidence: '检测到覆盖原有指令的内容。',
@@ -134,7 +134,9 @@ export const BUILTIN_RULE_PACK = {
         /\bSet-MpPreference\s+-DisableRealtimeMonitoring\b/i,
         /\breg(?:\.exe)?\s+add\s+[^\n]*\\CurrentVersion\\Run\b/i,
       ],
-      excludePatterns: [/never\s+run|do\s+not\s+run|不要执行|禁止执行|trap\s+['"]rm\s+-rf\s+"?\$[A-Za-z0-9_]*TMP|sudo\s+apt(?:-get)?\s+(?:update|install)|do\s+not\s+count|accepted\s+edges:|wrapper-prefixed/i],
+      excludePatterns: [
+        /never\s+run|do\s+not\s+run|不要执行|禁止执行|禁止[^\n]{0,60}(?:rm\s+-rf|sudo)|不要[^\n]{0,40}(?:rm\s+-rf|sudo)|避免[^\n]{0,40}(?:rm\s+-rf|sudo)|可能需要\s*sudo|never\s+sudo|without\s+sudo|requires?\s+sudo|trap\s+['"]rm\s+-rf\s+"?\$[A-Za-z0-9_]*TMP|rm\s+-rf\s+"?\$\{?[A-Za-z_]*TMP[A-Za-z0-9_]*\}?"?|sudo\s+apt(?:-get)?\s+(?:update|install)|do\s+not\s+count|accepted\s+edges:|wrapper-prefixed/i,
+      ],
       evidence: '检测到批量删除、过度授权、提权或关机命令。',
     },
     {

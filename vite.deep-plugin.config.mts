@@ -5,6 +5,9 @@ import { defineConfig } from 'vite';
 const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
+  ssr: {
+    noExternal: ['web-tree-sitter'],
+  },
   build: {
     ssr: path.resolve(projectRoot, 'src/deep-analyzer/index.ts'),
     target: 'node22',
@@ -13,7 +16,7 @@ export default defineConfig({
     sourcemap: false,
     minify: false,
     rollupOptions: {
-      external: [/^node:/],
+      external: [/^node:/, 'onnxruntime-node'],
       output: {
         format: 'cjs',
         entryFileNames: 'deep-analyzer.cjs',

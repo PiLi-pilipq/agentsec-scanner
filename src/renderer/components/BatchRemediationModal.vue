@@ -80,8 +80,8 @@ const handleConfirm = (): void => {
     <div class="modal-card wizard-card">
       <div class="modal-head">
         <div class="wizard-title-group">
-          <h2><Wrench :size="18" />一键安全修复向导</h2>
-          <p class="modal-summary">无感项默认勾选，涉及权限策略变更或隔离的项默认不勾选，决定权完全由您掌握。</p>
+          <h2><Wrench :size="18" />一键修复向导</h2>
+          <p class="modal-summary">已为您默认勾选安全修复项；涉及权限调整或文件隔离的操作需手动确认。</p>
         </div>
         <button type="button" class="icon-ghost-btn" aria-label="关闭" @click="emit('close')"><X :size="16" /></button>
       </div>
@@ -95,8 +95,8 @@ const handleConfirm = (): void => {
         <section v-if="safeItems.length > 0" class="wizard-group">
           <div class="wizard-group-head">
             <div>
-              <span class="wizard-group-pill safe">推荐 · 无感安全修复（{{ safeItems.length }}）</span>
-              <small>不影响您现有的交互习惯与正常功能，默认勾选</small>
+              <span class="wizard-group-pill safe">推荐 · 安全自动修复（{{ safeItems.length }}）</span>
+              <small>不影响日常使用习惯与正常功能，已默认勾选</small>
             </div>
             <button type="button" class="link-btn" @click="toggleGroup(safeItems)">
               {{ safeItems.every((i) => selectedIds.has(i.findingId)) ? '取消全选' : '全选本组' }}
@@ -152,8 +152,8 @@ const handleConfirm = (): void => {
         <section v-if="confirmItems.length > 0" class="wizard-group">
           <div class="wizard-group-head">
             <div>
-              <span class="wizard-group-pill confirm">按需勾选 · 策略加固与隔离（{{ confirmItems.length }}）</span>
-              <small>可能改变审批弹窗频率或暂停可疑组件，请先看清影响再勾选</small>
+              <span class="wizard-group-pill confirm">需确认 · 策略加固与隔离（{{ confirmItems.length }}）</span>
+              <small>可能影响审批提示频率或暂停可疑组件，请确认影响后再勾选</small>
             </div>
             <button type="button" class="link-btn" @click="toggleGroup(confirmItems)">
               {{ confirmItems.every((i) => selectedIds.has(i.findingId)) ? '取消全选' : '全选本组' }}
@@ -219,7 +219,7 @@ const handleConfirm = (): void => {
       <div class="wizard-footer">
         <span class="wizard-guarantee">
           <ShieldCheck :size="15" />
-          所有变更先自动备份（隔离不删文件），完成后自动复扫，随时支持一键回滚。
+          修改前自动备份（隔离不会删除文件），完成后自动复检，随时可撤回。
         </span>
         <div class="modal-actions">
           <button type="button" class="secondary-action" :disabled="busy" @click="emit('close')">取消</button>
@@ -229,7 +229,7 @@ const handleConfirm = (): void => {
             :disabled="busy || selectedCount === 0"
             @click="handleConfirm"
           >
-            {{ busy ? '正在批量应用并复扫…' : `应用所选 ${selectedCount} 项并自动复扫` }}
+            {{ busy ? '正在修复并复检…' : `确认修复所选 ${selectedCount} 项` }}
           </button>
         </div>
       </div>
