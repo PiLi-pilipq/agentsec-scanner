@@ -4,6 +4,13 @@ import { homedir, platform } from 'node:os';
 import path from 'node:path';
 
 import type { TargetSummary } from '../shared/contracts';
+import {
+  discoverDirectoryAssets,
+  isBackgroundAsset,
+  summarizeAgentInstances,
+  type AgentInstanceSummary,
+  type IdentifiedAsset,
+} from './asset-discovery';
 
 export interface AdditionalScanRoot {
   label: string;
@@ -746,6 +753,9 @@ const formatGenericDisplayName = (rawBase: string): string => {
 const identifyAdapter = (rootPath: string): AgentAdapter =>
   adapters.find((adapter) => adapter.matches(rootPath)) ?? genericAdapter;
 
+const findAdapterById = (adapterId: string | undefined): AgentAdapter | undefined =>
+  adapterId ? adapters.find((adapter) => adapter.id === adapterId) : undefined;
+
 const targetId = (rootPath: string): string =>
   `target_${createHash('sha256').update(rootPath).digest('hex').slice(0, 16)}`;
 
@@ -1007,11 +1017,15 @@ export async function registerTarget(
     additionalRoots?: readonly AdditionalScanRoot[];
     excludedSubpaths?: readonly string[];
     isProjectWorkspace?: boolean;
+    adapterOverride?: string;
+    displaySuffix?: string;
   } = {},
 ): Promise<InternalTarget> {
   const rootPath = await realpath(path.resolve(candidate));
   await access(rootPath);
-  const adapter = identifyAdapter(rootPath);
+  const pathAdapter = identifyAdapter(rootPath);
+  const overrideAdapter = pathAdapter.id === 'generic' ? findAdapterById(options.adapterOverride) : undefined;
+  const adapter = overrideAdapter ?? pathAdapter;
   const detectedVersion = await adapter.detectVersion?.(rootPath);
   const base = path.basename(rootPath);
   const treatAsProjectWorkspace = adapter.id === 'generic'
@@ -1042,6 +1056,14 @@ export async function registerTarget(
     }
   }
 
+  const suffix = options.displaySuffix?.trim();
+  const baseDisplayName = treatAsProjectWorkspace
+    ? `项目 · ${formatGenericDisplayName(base) || base}`
+    : (adapter.id === 'generic' ? formatGenericDisplayName(base) || adapter.name : adapter.name);
+  const displayName = !treatAsProjectWorkspace && adapter.id !== 'generic' && suffix
+    ? `${baseDisplayName} (${suffix})`
+    : baseDisplayName;
+
   return {
     rootPath,
     ...(validCompanionFiles.length > 0 ? { companionFiles: validCompanionFiles } : {}),
@@ -1049,15 +1071,186 @@ export async function registerTarget(
     ...(options.excludedSubpaths && options.excludedSubpaths.length > 0 ? { excludedSubpaths: options.excludedSubpaths } : {}),
     summary: {
       id: targetId(rootPath),
-      name: treatAsProjectWorkspace
-        ? `项目 · ${formatGenericDisplayName(base) || base}`
-        : (adapter.id === 'generic' ? formatGenericDisplayName(base) || adapter.name : adapter.name),
+      name: displayName,
       kind: treatAsProjectWorkspace ? 'Project Workspace' : adapter.kind,
       adapterId: treatAsProjectWorkspace ? 'project-workspace' : adapter.id,
       ...(detectedVersion ? { detectedVersion } : {}),
       status: 'ready',
     },
   };
+}
+
+const MANUAL_ASSET_DISCOVERY_LIMITS = Object.freeze({
+  maxEntries: 4_000,
+  maxDepth: 5,
+  maxDurationMs: 2_500,
+});
+const MAX_MANUAL_SUB_INSTANCES = 16;
+
+const SOURCE_PROJECT_ROOT_MARKERS: readonly string[] = [
+  '.git',
+  'package.json',
+  'pyproject.toml',
+  'Cargo.toml',
+  'go.mod',
+  'pom.xml',
+];
+
+const isSourceProjectRoot = async (dirPath: string): Promise<boolean> => {
+  for (const marker of SOURCE_PROJECT_ROOT_MARKERS) {
+    try {
+      await lstat(path.join(dirPath, marker));
+      return true;
+    } catch {
+      // marker absent
+    }
+  }
+  return false;
+};
+
+const isStrongRecognizedInstance = (
+  instance: AgentInstanceSummary,
+  assetById: ReadonlyMap<string, IdentifiedAsset>,
+): boolean => {
+  for (const assetId of instance.assetIds) {
+    const asset = assetById.get(assetId);
+    if (!asset || isBackgroundAsset(asset)) continue;
+    if (
+      (asset.confidence === 'high' || asset.confidence === 'medium')
+      && (asset.kind === 'configuration' || asset.kind === 'mcp' || asset.kind === 'skill' || asset.kind === 'instruction')
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const isCanonicalSubpathOf = (parentDir: string, childDir: string): boolean => {
+  const rel = path.relative(parentDir, childDir);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
+
+const formatInstanceSuffix = (
+  selectedRoot: string,
+  instanceRoot: string,
+  recognizedAgentId: string,
+): string | undefined => {
+  const rel = path.relative(selectedRoot, instanceRoot).split(path.sep).filter(Boolean);
+  if (rel.length === 0) {
+    const cleaned = formatGenericDisplayName(path.basename(instanceRoot));
+    return cleaned || undefined;
+  }
+  const leaf = rel[rel.length - 1] ?? '';
+  if (leaf.startsWith('.')) {
+    if (rel.length >= 2) return rel[rel.length - 2];
+    if (identifyAdapter(instanceRoot).id === recognizedAgentId) return undefined;
+  }
+  return formatGenericDisplayName(leaf) || leaf;
+};
+
+/**
+ * Registers a single manually persisted directory, enriching non-standard directory names
+ * (e.g. a portable Codex or OpenClaw folder) using the bounded `asset-discovery` recognizer.
+ */
+export async function registerManualSingleTarget(candidate: string): Promise<InternalTarget> {
+  const rootPath = await realpath(path.resolve(candidate));
+  await access(rootPath);
+  if (identifyAdapter(rootPath).id !== 'generic') {
+    return registerTarget(rootPath);
+  }
+  try {
+    const { identification } = await discoverDirectoryAssets(rootPath, {
+      maxEntries: 500,
+      maxDepth: 2,
+      maxDurationMs: 1_000,
+    });
+    const assetById = new Map(identification.assets.map((asset) => [asset.id, asset]));
+    const instances = summarizeAgentInstances(identification.assets)
+      .filter((inst) => isStrongRecognizedInstance(inst, assetById));
+    const exactRootMatch = instances.find((inst) =>
+      path.resolve(inst.rootPath).toLowerCase() === rootPath.toLowerCase(),
+    );
+    if (exactRootMatch) {
+      const suffix = formatInstanceSuffix(rootPath, rootPath, exactRootMatch.agentId);
+      return registerTarget(rootPath, {
+        adapterOverride: exactRootMatch.agentId,
+        ...(suffix ? { displaySuffix: suffix } : {}),
+      });
+    }
+  } catch {
+    // Fall back cleanly to standard generic/project registration.
+  }
+  return registerTarget(rootPath);
+}
+
+/**
+ * Registers a user-selected directory via "添加目录", integrating the bounded `asset-discovery`
+ * traversal & recognition engine to:
+ * 1. Accurately identify non-standard/portable single agent roots (e.g. custom-named Codex/OpenClaw dirs);
+ * 2. Discover and register multiple real agent configuration roots inside a container/backup folder
+ *    while filtering out fixtures, node_modules, caches, and avoiding splitting ordinary source projects.
+ */
+export async function registerDirectoryTargets(candidate: string): Promise<InternalTarget[]> {
+  const rootPath = await realpath(path.resolve(candidate));
+  await access(rootPath);
+
+  if (identifyAdapter(rootPath).id !== 'generic') {
+    return [await registerTarget(rootPath)];
+  }
+
+  if (await isSourceProjectRoot(rootPath)) {
+    return [await registerTarget(rootPath)];
+  }
+
+  try {
+    const { identification } = await discoverDirectoryAssets(rootPath, MANUAL_ASSET_DISCOVERY_LIMITS);
+    const assetById = new Map(identification.assets.map((asset) => [asset.id, asset]));
+    const strongInstances = summarizeAgentInstances(identification.assets)
+      .filter((inst) => isStrongRecognizedInstance(inst, assetById));
+
+    if (strongInstances.length > 0) {
+      const exactRootMatch = strongInstances.find((inst) =>
+        path.resolve(inst.rootPath).toLowerCase() === rootPath.toLowerCase(),
+      );
+      if (exactRootMatch && strongInstances.length === 1) {
+        const suffix = formatInstanceSuffix(rootPath, rootPath, exactRootMatch.agentId);
+        return [await registerTarget(rootPath, {
+          adapterOverride: exactRootMatch.agentId,
+          ...(suffix ? { displaySuffix: suffix } : {}),
+        })];
+      }
+
+      const registered: InternalTarget[] = [];
+      const seenRoots = new Set<string>();
+      for (const inst of strongInstances) {
+        if (registered.length >= MAX_MANUAL_SUB_INSTANCES) break;
+        try {
+          const canonicalInstRoot = await realpath(path.resolve(inst.rootPath));
+          if (!isCanonicalSubpathOf(rootPath, canonicalInstRoot)) continue;
+          const normKey = canonicalInstRoot.toLowerCase();
+          if (seenRoots.has(normKey)) continue;
+          seenRoots.add(normKey);
+
+          const suffix = formatInstanceSuffix(rootPath, canonicalInstRoot, inst.agentId);
+          const target = await registerTarget(canonicalInstRoot, {
+            adapterOverride: inst.agentId,
+            ...(suffix ? { displaySuffix: suffix } : {}),
+          });
+          registered.push(target);
+        } catch {
+          // Skip inaccessible discovered sub-root.
+        }
+      }
+
+      if (registered.length > 0) {
+        return registered;
+      }
+    }
+  } catch {
+    // Graceful fallback if directory traversal cannot run (e.g. symlink root or permission error).
+  }
+
+  return [await registerTarget(rootPath)];
 }
 
 export async function discoverTargets(): Promise<InternalTarget[]> {

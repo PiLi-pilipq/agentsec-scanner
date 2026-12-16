@@ -7,6 +7,7 @@ import type {
   ScanResult,
   Severity,
 } from '../shared/contracts';
+import { APP_VERSION, APP_VERSION_TAG } from '../shared/version';
 import { buildSarifReport } from './sarif';
 
 const escapeHtml = (value: string): string =>
@@ -225,7 +226,7 @@ const buildHtmlReport = (result: ScanResult, redacted: boolean): string => {
       </div>
     </section>
     ${findingsHtml}
-    <footer>Generated locally by AgentSec Scanner v0.2.1 · Pure Offline Security Audit</footer>
+    <footer>Generated locally by AgentSec Scanner ${APP_VERSION_TAG} · Pure Offline Security Audit</footer>
   </main>
 </body>
 </html>`;
@@ -252,7 +253,7 @@ export function buildFormattedReport(
   if (format === 'json') {
     const jsonPayload = JSON.stringify({
       tool: 'AgentSec Scanner',
-      version: '0.2.1',
+      version: APP_VERSION,
       exportedAt: new Date().toISOString(),
       redacted: redactPaths,
       target: result.target,

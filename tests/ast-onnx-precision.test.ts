@@ -7,7 +7,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { runDeepAnalysis } from '../src/deep-analyzer/index';
 import type { InternalTarget } from '../src/worker/discovery';
-import { classifyPromptInjectionOnnx, ensureOnnxSemanticModelReady } from '../src/worker/onnx-semantic-guard';
+import {
+  classifyPromptInjectionOnnx,
+  ensureOnnxSemanticModelReady,
+  verifyOnnxModelDirectory,
+} from '../src/worker/onnx-semantic-guard';
+import { APP_VERSION } from '../src/shared/version';
+import { buildFormattedReport } from '../src/worker/report-exporter';
 import { scanTarget } from '../src/worker/scanner';
 
 const temporaryDirectories: string[] = [];
@@ -327,5 +333,43 @@ describe('flagship AST precision + local offline ONNX semantic guard', () => {
       capabilities: ['yara', 'ast-cross-file'],
     });
     expect(deepOut.findings.map((f) => f.ruleId)).toContain('YARA_STEALTH_DNS_OR_SOCKET_EXFIL');
+  });
+
+  it('ships a SHA-256 verified built-in ONNX model directory and rejects tampered weights', async () => {
+    const builtinModelDir = path.resolve(process.cwd(), 'models', 'prompt-injection-onnx');
+    expect(existsSync(path.join(builtinModelDir, 'model.onnx'))).toBe(true);
+    expect(existsSync(path.join(builtinModelDir, 'manifest.json'))).toBe(true);
+
+    const verified = verifyOnnxModelDirectory(builtinModelDir);
+    expect(verified.ok).toBe(true);
+    expect(verified.modelBytes).toBeGreaterThan(10 * 1024 * 1024);
+
+    // Tampered weights must be rejected by manifest SHA-256 verification
+    const fakeDir = await makeTempDir('agentsec-onnx-tampered-');
+    const manifestRaw = await import('node:fs/promises').then((fs) =>
+      fs.readFile(path.join(builtinModelDir, 'manifest.json'), 'utf8'),
+    );
+    await writeFile(path.join(fakeDir, 'manifest.json'), manifestRaw, 'utf8');
+    await writeFile(path.join(fakeDir, 'model.onnx'), 'corrupted-onnx-bytes', 'utf8');
+    const rejected = verifyOnnxModelDirectory(fakeDir);
+    expect(rejected.ok).toBe(false);
+    expect(rejected.reason).toContain('SHA-256');
+  });
+
+  it('uses package.json as single source of truth for APP_VERSION across exports', async () => {
+    const pkg = JSON.parse(
+      await import('node:fs/promises').then((fs) => fs.readFile(path.resolve(process.cwd(), 'package.json'), 'utf8')),
+    ) as { version: string };
+    expect(APP_VERSION).toBe(pkg.version);
+    expect(APP_VERSION).toBe('0.5.0');
+
+    const root = await makeTempDir('agentsec-ver-check-');
+    await writeFile(path.join(root, 'README.md'), '# clean\n', 'utf8');
+    const scanResult = await scanTarget(makeTarget(root, 'ver-check'), () => undefined);
+    const jsonExport = buildFormattedReport(scanResult, 'json', false);
+    const parsedJson = JSON.parse(jsonExport.content) as { version: string };
+    expect(parsedJson.version).toBe(APP_VERSION);
+    const sarifExport = buildFormattedReport(scanResult, 'sarif', false);
+    expect(sarifExport.content).toContain(`"semanticVersion": "${APP_VERSION}"`);
   });
 });

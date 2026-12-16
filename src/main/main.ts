@@ -124,19 +124,19 @@ const registerIpc = (): void => {
     assertTrusted(event);
     return worker().request<TargetSummary[]>({ operation: 'discover' });
   });
-  ipcMain.handle(CHANNELS.choose, async (event): Promise<TargetSummary | null> => {
+  ipcMain.handle(CHANNELS.choose, async (event): Promise<TargetSummary[] | null> => {
     assertTrusted(event);
     const options: Electron.OpenDialogOptions = {
-      title: '选择智能体数据目录',
+      title: '选择智能体或包含多个智能体的目录',
       properties: ['openDirectory'],
-      buttonLabel: '安全检查此目录',
+      buttonLabel: '添加并识别目录',
     };
     const result = mainWindow
       ? await dialog.showOpenDialog(mainWindow, options)
       : await dialog.showOpenDialog(options);
     const rootPath = result.filePaths[0];
     if (result.canceled || !rootPath) return null;
-    return worker().request<TargetSummary>({ operation: 'register-target', rootPath });
+    return worker().request<TargetSummary[]>({ operation: 'register-directory', rootPath });
   });
   ipcMain.handle(CHANNELS.scan, async (event, rawTargetId: unknown, rawOptions?: unknown): Promise<ScanResult> => {
     assertTrusted(event);

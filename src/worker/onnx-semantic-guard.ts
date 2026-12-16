@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -106,6 +107,72 @@ const findModelDirectory = (): string | undefined => {
   return undefined;
 };
 
+interface OnnxModelManifest {
+  acceptedModelSha256?: string[];
+  files?: Record<string, { bytes?: number; sha256?: string }>;
+}
+
+const verifiedDirCache = new Map<string, { ok: boolean; modelBytes: number; reason?: string }>();
+
+const sha256File = (filePath: string): string =>
+  createHash('sha256').update(readFileSync(filePath)).digest('hex');
+
+export function verifyOnnxModelDirectory(modelDir: string): { ok: boolean; modelBytes: number; reason?: string } {
+  const cached = verifiedDirCache.get(modelDir);
+  if (cached) return cached;
+
+  const modelPath = path.join(modelDir, 'model.onnx');
+  let modelBytes = 0;
+  try {
+    modelBytes = statSync(modelPath).size;
+  } catch {
+    const res = { ok: false, modelBytes: 0, reason: '缺少本地 ONNX 模型权重文件' };
+    verifiedDirCache.set(modelDir, res);
+    return res;
+  }
+  if (modelBytes <= 0) {
+    const res = { ok: false, modelBytes: 0, reason: '本地 ONNX 模型权重文件为空' };
+    verifiedDirCache.set(modelDir, res);
+    return res;
+  }
+
+  const manifestPath = path.join(modelDir, 'manifest.json');
+  if (existsSync(manifestPath)) {
+    try {
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as OnnxModelManifest;
+      const accepted = new Set((manifest.acceptedModelSha256 ?? []).map((h) => h.toLowerCase()));
+      const declaredModelHash = manifest.files?.['model.onnx']?.sha256?.toLowerCase();
+      if (declaredModelHash) accepted.add(declaredModelHash);
+      if (accepted.size > 0) {
+        const actualModelHash = sha256File(modelPath);
+        if (!accepted.has(actualModelHash)) {
+          const res = { ok: false, modelBytes, reason: '本地 ONNX 模型权重 SHA-256 校验未通过，已拒绝加载' };
+          verifiedDirCache.set(modelDir, res);
+          return res;
+        }
+      }
+      for (const name of ['config.json', 'tokenizer.json', 'tokenizer_config.json', 'special_tokens_map.json']) {
+        const expected = manifest.files?.[name]?.sha256?.toLowerCase();
+        if (!expected) continue;
+        const assetPath = path.join(modelDir, name);
+        if (!existsSync(assetPath) || sha256File(assetPath) !== expected) {
+          const res = { ok: false, modelBytes, reason: `本地 ONNX 配套文件 ${name} 完整性校验未通过` };
+          verifiedDirCache.set(modelDir, res);
+          return res;
+        }
+      }
+    } catch {
+      const res = { ok: false, modelBytes, reason: '本地 ONNX 模型清单 manifest.json 损坏或不可解析' };
+      verifiedDirCache.set(modelDir, res);
+      return res;
+    }
+  }
+
+  const res = { ok: true, modelBytes };
+  verifiedDirCache.set(modelDir, res);
+  return res;
+}
+
 export function inspectOnnxModelStatus(): {
   available: boolean;
   modelName: string;
@@ -119,16 +186,11 @@ export function inspectOnnxModelStatus(): {
       modelBytes: 0,
     };
   }
-  let modelBytes = 0;
-  try {
-    modelBytes = statSync(path.join(dir, 'model.onnx')).size;
-  } catch {
-    modelBytes = 0;
-  }
+  const verified = verifyOnnxModelDirectory(dir);
   return {
-    available: modelBytes > 0,
+    available: verified.ok,
     modelName: ONNX_MODEL_LABEL,
-    modelBytes,
+    modelBytes: verified.modelBytes,
   };
 }
 
@@ -157,6 +219,8 @@ export async function ensureOnnxSemanticModelReady(): Promise<boolean> {
     try {
       const modelDir = findModelDirectory();
       if (!modelDir) return null;
+      const integrity = verifyOnnxModelDirectory(modelDir);
+      if (!integrity.ok) return null;
       const ort = loadOrtModule();
       if (!ort) return null;
 

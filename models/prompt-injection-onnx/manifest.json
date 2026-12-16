@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "modelId": "testsavantai/prompt-injection-defender-small-v0-onnx",
+  "variant": "int8-dynamic-quint8",
+  "license": "Apache-2.0",
+  "quantization": {
+    "method": "onnxruntime.quantization.quantize_dynamic",
+    "weightType": "QUInt8",
+    "sourceModelSha256": "7cf77ec204721d8178bfc8826b763774f2138d95e3380f4a460629aae21455c"
+  },
+  "acceptedModelSha256": [
+    "ac6e2d673f1b921ae0db7c31e30e23c838ca1f93fe8cf74332cab05cece02784",
+    "7cf77ec204721d8178bfc8826b763774f2138d95e3380f4a460629aae21455c"
+  ],
+  "files": {
+    "model.onnx": {
+      "bytes": 28980274,
+      "sha256": "ac6e2d673f1b921ae0db7c31e30e23c838ca1f93fe8cf74332cab05cece02784"
+    },
+    "config.json": {
+      "bytes": 975,
+      "sha256": "832494be4c3615798fdbf2186ed57f7e38cedf17351d01c1462207692a4c951f"
+    },
+    "tokenizer.json": {
+      "bytes": 711396,
+      "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
+    },
+    "tokenizer_config.json": {
+      "bytes": 1270,
+      "sha256": "ae57eda34a3d4e3bbab5edd30c5b7e4ee3c493fa48c2e1af1443b6bd619afc19"
+    },
+    "special_tokens_map.json": {
+      "bytes": 125,
+      "sha256": "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3"
+    }
+  }
+}

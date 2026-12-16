@@ -486,6 +486,7 @@ const workerPayloadSchema = z.union([
 export const workerRequestSchema = z.discriminatedUnion('operation', [
   z.object({ ...versionEnvelope, requestId: idSchema, operation: z.literal('discover') }),
   z.object({ ...versionEnvelope, requestId: idSchema, operation: z.literal('register-target'), rootPath: z.string().min(1) }),
+  z.object({ ...versionEnvelope, requestId: idSchema, operation: z.literal('register-directory'), rootPath: z.string().min(1) }),
   z.object({
     ...versionEnvelope,
     requestId: idSchema,

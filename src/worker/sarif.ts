@@ -1,4 +1,5 @@
 import type { Finding, SarifExportPayload, ScanResult, Severity } from '../shared/contracts';
+import { APP_VERSION } from '../shared/version';
 import { inferStandards } from './owasp-taxonomy';
 
 const sarifLevel = (severity: Severity): 'error' | 'warning' | 'note' => {
@@ -91,8 +92,8 @@ export function buildSarifReport(result: ScanResult): SarifExportPayload {
         tool: {
           driver: {
             name: 'AgentSec Scanner',
-            version: '0.2.1',
-            semanticVersion: '0.2.1',
+            version: APP_VERSION,
+            semanticVersion: APP_VERSION,
             informationUri: 'https://agentsec.example/',
             rules,
           },

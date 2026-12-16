@@ -40,6 +40,7 @@ import {
   type ScanProfileMode,
   type TargetSummary,
 } from '../../shared/contracts';
+import { APP_VERSION_TAG } from '../../shared/version';
 import type {
   BatchConcurrencyMode,
   EditableScanOptions,
@@ -957,7 +958,7 @@ const setMaxFileBytes = (bytes: number): void => emit('update-scan-option', 'max
               <div class="diag-row">
                 <div class="diag-main">
                   <b>客户端与规则包版本</b>
-                  <span>AgentSec Scanner <code>v0.2.1</code> · 安全规则库 <code>{{ rulePackShort }}</code></span>
+                  <span>AgentSec Scanner <code>{{ APP_VERSION_TAG }}</code> · 安全规则库 <code>{{ rulePackShort }}</code></span>
                 </div>
                 <span class="diag-badge neutral"><SlidersHorizontal :size="12" />纯本地只读</span>
               </div>

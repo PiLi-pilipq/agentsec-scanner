@@ -13,6 +13,6 @@ AgentSec Scanner incorporates clean-room TypeScript static rule designs, securit
 5. **Tree-sitter (`web-tree-sitter` & `@vscode/tree-sitter-wasm`)** (MIT License)
    - Multi-language WebAssembly AST parsing for Python, JavaScript, TypeScript, TSX, and Bash static precision analysis.
 6. **ONNX Runtime (`onnxruntime-node`) & `testsavantai/prompt-injection-defender-small-v0-onnx`** (MIT / Apache License 2.0)
-   - Optional built-in offline local ONNX prompt-injection semantic classifier.
+   - Built-in offline local ONNX prompt-injection semantic classifier (shipped with dynamic QUInt8 quantized weights derived from the upstream Apache-2.0 model and verified by SHA-256 manifest).
 7. **Fontsource Variable Fonts (`Plus Jakarta Sans`, `Noto Sans SC`, `JetBrains Mono`)** (SIL Open Font License 1.1)
    - Offline bundled variable UI, Chinese, and monospace typography assets.

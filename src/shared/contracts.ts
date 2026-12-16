@@ -464,7 +464,7 @@ export interface ClearCacheOutcome {
 
 export interface DesktopBridge {
   discoverTargets: () => Promise<TargetSummary[]>;
-  chooseTarget: () => Promise<TargetSummary | null>;
+  chooseTarget: () => Promise<TargetSummary[] | TargetSummary | null>;
   startScan: (targetId: string, options?: ScanOptions) => Promise<ScanResult>;
   exportSarif: (scanId: string) => Promise<SarifExportOutcome>;
   exportReport?: (scanId: string, options: ReportExportOptions) => Promise<SarifExportOutcome>;
@@ -500,6 +500,7 @@ export interface DesktopBridge {
 export type WorkerRequest =
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'discover' }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'register-target'; rootPath: string }
+  | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'register-directory'; rootPath: string }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'scan'; targetId: string; options?: ScanOptions }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'export-sarif'; scanId: string }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'export-report'; scanId: string; format: ReportExportFormat; redactPaths: boolean }

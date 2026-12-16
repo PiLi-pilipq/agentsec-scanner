@@ -335,13 +335,36 @@ export function useScanner() {
   const chooseTarget = async (): Promise<void> => {
     error.value = '';
     try {
-      const chosen = await bridge.chooseTarget();
-      if (!chosen) return;
-      if (!targets.value.some((item) => item.id === chosen.id)) targets.value.push(chosen);
-      selectedTargetId.value = chosen.id;
+      const chosenRaw = await bridge.chooseTarget();
+      if (!chosenRaw) return;
+      const chosenList = Array.isArray(chosenRaw) ? chosenRaw : [chosenRaw];
+      if (chosenList.length === 0) return;
+
+      const addedTargets: TargetSummary[] = [];
+      for (const item of chosenList) {
+        const existingIdx = targets.value.findIndex((existing) => existing.id === item.id);
+        if (existingIdx >= 0) {
+          targets.value[existingIdx] = item;
+        } else {
+          targets.value.push(item);
+          addedTargets.push(item);
+        }
+      }
+
+      const first = chosenList[0]!;
+      selectedTargetId.value = first.id;
       discoveryCompleted.value = true;
       view.value = 'discovery';
-      showNotice(`已添加 ${chosen.name}。`);
+
+      if (chosenList.length > 1) {
+        const previewNames = chosenList.slice(0, 3).map((item) => item.name).join('、');
+        const more = chosenList.length > 3 ? ` 等 ${chosenList.length} 项` : '';
+        showNotice(`已在所选目录中自动发现并添加 ${chosenList.length} 个智能体实例（${previewNames}${more}）。`);
+      } else if (addedTargets.length === 0) {
+        showNotice(`「${first.name}」已在应用列表中。`);
+      } else {
+        showNotice(`已添加 ${first.name}。`);
+      }
     } catch (reason) {
       error.value = toMessage(reason);
     }

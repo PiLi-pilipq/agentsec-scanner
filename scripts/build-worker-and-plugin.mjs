@@ -7,6 +7,8 @@ import { build } from 'vite';
 
 const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(projectRoot, '..');
+const packageJson = JSON.parse(await readFile(path.join(repoRoot, 'package.json'), 'utf8'));
+const appVersion = String(packageJson.version || '0.0.0');
 
 // Generate an ephemeral in-memory Ed25519 signing keypair for this build.
 // The private key never touches disk or git; its public key is compiled into worker.cjs,
@@ -33,7 +35,7 @@ const entrypointSha256 = createHash('sha256').update(await readFile(entrypointFi
 const unsignedManifest = {
   schemaVersion: 'agentsec.analyzer.v1',
   id: 'agentsec.builtin.deep-yara-ast',
-  version: '0.2.1',
+  version: appVersion,
   runtime: 'node',
   entrypoint: 'deep-analyzer.cjs',
   entrypointSha256,
@@ -73,14 +75,41 @@ for (const lang of ['python', 'javascript', 'typescript', 'tsx', 'bash']) {
   }
 }
 
-// Bundle local offline ONNX prompt-injection model assets into dist-worker/models/prompt-injection-onnx/
+// Bundle & verify local offline ONNX prompt-injection model assets into dist-worker/models/prompt-injection-onnx/
 const modelSrcDir = path.join(repoRoot, 'models', 'prompt-injection-onnx');
-if (existsSync(modelSrcDir)) {
-  const modelOutDir = path.join(repoRoot, 'dist-worker', 'models', 'prompt-injection-onnx');
-  await mkdir(modelOutDir, { recursive: true });
-  for (const entry of await readdir(modelSrcDir)) {
-    await copyFile(path.join(modelSrcDir, entry), path.join(modelOutDir, entry));
+const manifestPath = path.join(modelSrcDir, 'manifest.json');
+if (!existsSync(modelSrcDir) || !existsSync(manifestPath)) {
+  throw new Error(`Missing ONNX model directory or manifest.json at ${modelSrcDir}.`);
+}
+const modelManifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+const acceptedModelHashes = new Set((modelManifest.acceptedModelSha256 ?? []).map((h) => String(h).toLowerCase()));
+const requiredModelFiles = Object.keys(modelManifest.files ?? {});
+if (!requiredModelFiles.includes('model.onnx')) {
+  requiredModelFiles.unshift('model.onnx');
+}
+const modelOutDir = path.join(repoRoot, 'dist-worker', 'models', 'prompt-injection-onnx');
+await mkdir(modelOutDir, { recursive: true });
+for (const filename of requiredModelFiles) {
+  const srcFile = path.join(modelSrcDir, filename);
+  if (!existsSync(srcFile)) {
+    throw new Error(`Missing required ONNX model asset: ${srcFile}. Restore via git checkout or run "npm run download:model".`);
+  }
+  const actualHash = createHash('sha256').update(await readFile(srcFile)).digest('hex');
+  if (filename === 'model.onnx' && acceptedModelHashes.size > 0) {
+    if (!acceptedModelHashes.has(actualHash)) {
+      throw new Error(`ONNX model.onnx SHA-256 mismatch (got ${actualHash}). Refusing to bundle unverified weights.`);
+    }
+  } else {
+    const expectedHash = modelManifest.files?.[filename]?.sha256?.toLowerCase();
+    if (expectedHash && actualHash !== expectedHash) {
+      throw new Error(`ONNX asset ${filename} SHA-256 mismatch (expected ${expectedHash}, got ${actualHash}).`);
+    }
   }
 }
+for (const entry of await readdir(modelSrcDir)) {
+  if (entry.endsWith('.tmp')) continue;
+  await copyFile(path.join(modelSrcDir, entry), path.join(modelOutDir, entry));
+}
+console.log(`Verified & bundled offline ONNX model (${modelManifest.variant || 'default'}) into dist-worker/models.`);
 
 console.log(`Signed built-in deep analyzer plugin (${entrypointSha256.slice(0, 16)}…).`);

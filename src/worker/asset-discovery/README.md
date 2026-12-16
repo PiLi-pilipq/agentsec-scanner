@@ -24,8 +24,6 @@ The CLI asks for a path, limits, optional exclusions, and whether to export a JS
 
 ## Existing scanner integration boundary
 
-- \`src/worker/discovery.ts\`: current multi-Agent system discovery and target registration.
-- \`src/worker/asset-inventory.ts\`: security scanner's MCP, Skill, extension, and sub-agent inventory.
-- \`src/worker/asset-discovery/\`: opt-in selected-directory traversal, bounded feature recognition, grouping and local test report.
-
-The new module is not yet wired into Electron IPC, the renderer, or the installable application. Do not copy this directory over the existing discovery adapter or asset inventory.
+- `src/worker/discovery.ts`: multi-Agent system discovery (38+ adapters) and target registration; delegates to `asset-discovery` in `registerDirectoryTargets()` / `registerManualSingleTarget()` with bounded limits (`4,000` entries / depth `5` / `2.5s`) when users manually add non-standard or multi-instance directories via "添加目录".
+- `src/worker/asset-inventory.ts`: security scanner's MCP, Skill, extension, and sub-agent inventory.
+- `src/worker/asset-discovery/`: bounded selected-directory traversal, feature recognition, noise filtering (`example`/`dependency-package`/`cache`), instance grouping, and standalone local test report CLI (`npm run test:traversal`).

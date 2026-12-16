@@ -16,7 +16,12 @@ import type {
 import { QUICK_RULE_PACK_VERSION, WORKER_SCHEMA_VERSION } from '../shared/contracts';
 import { workerRequestSchema } from '../shared/schemas';
 import { getVerifiedDeepPluginIdentity, shutdownDeepPluginDaemon } from './deep-plugin';
-import { discoverTargets, registerTarget, type InternalTarget } from './discovery';
+import {
+  discoverTargets,
+  registerDirectoryTargets,
+  registerManualSingleTarget,
+  type InternalTarget,
+} from './discovery';
 import { buildFindingPreview, resolveSafeFindingPath } from './finding-inspector';
 import { probeLocalOllama } from './ollama-judge';
 import { inspectOnnxModelStatus } from './onnx-semantic-guard';
@@ -265,14 +270,22 @@ if (!isMainThread && parentPort) {
     switch (request.operation) {
       case 'discover': {
         const found = await discoverTargets();
-        const merged = await stateStore.mergeDiscoveredTargets(found, (rootPath) => registerTarget(rootPath));
+        const merged = await stateStore.mergeDiscoveredTargets(found, (rootPath) => registerManualSingleTarget(rootPath));
         payload = merged.map((target) => target.summary);
         break;
       }
       case 'register-target': {
-        const target = await registerTarget(request.rootPath);
+        const target = await registerManualSingleTarget(request.rootPath);
         await stateStore.registerManualTarget(target);
         payload = target.summary;
+        break;
+      }
+      case 'register-directory': {
+        const discoveredTargets = await registerDirectoryTargets(request.rootPath);
+        for (const target of discoveredTargets) {
+          await stateStore.registerManualTarget(target);
+        }
+        payload = discoveredTargets.map((target) => target.summary);
         break;
       }
       case 'scan': {

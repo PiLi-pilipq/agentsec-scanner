@@ -305,7 +305,7 @@ const buildResult = (previousVisibleIds?: readonly string[]): ScanResult => {
 
 export const demoBridge: DesktopBridge = {
   discoverTargets: async () => [target],
-  chooseTarget: async () => target,
+  chooseTarget: async () => [target],
   startScan: async () => {
     const scanId = `demo-scan-${Date.now()}`;
     const steps = [

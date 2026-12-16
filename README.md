@@ -2,7 +2,7 @@
 
 > **本地优先（Local-First）的 AI 智能体安全扫描、资产盘点与可逆修复桌面控制台**
 
-`v0.2.1` · 规则包 `agentsec.quick.2026.12.1` · 支持 **Windows / macOS / Linux** · Vue 3 + Electron + Node.js Sidecar Worker + Tree-sitter WASM AST + 本地离线 ONNX 语义复核 + Ed25519 签名深度插件
+`v0.5.0` · 规则包 `agentsec.quick.2026.12.1` · 支持 **Windows / macOS / Linux** · Vue 3 + Electron + Node.js Sidecar Worker + Tree-sitter WASM AST + 内置离线 ONNX 语义复核 + Ed25519 签名深度插件
 
 AgentSec Scanner 能够自动发现本机安装的各类 AI 编程智能体、桌面宿主、CLI 工具、MCP 服务与共享 Skill 仓库，在纯本地离线隔离环境中执行 **23 项静态规则、多语言 Tree-sitter AST 语义精校、函数作用域与跨文件污点分析、本地离线 ONNX 提示注入复核、子代理/MCP 资产对账以及签名深度插件检查**；同时提供可预览 Diff 的安全修复向导、本地隔离区、SHA-256 防篡改指纹信任机制与 OASIS SARIF 2.1.0 标准报告导出。
 
@@ -31,7 +31,7 @@ AgentSec Scanner 能够自动发现本机安装的各类 AI 编程智能体、�
 
 ### 1. 多平台智能体发现与全机态势盘
 - **38+ 主流智能体一等适配器**：覆盖 OpenClaw、Claude Code（含伴随配置 `~/.claude.json`）、Claude Desktop、OpenAI Codex、Google Antigravity、Gemini CLI、Cursor、Windsurf、Trae / Trae CN、Qoder / Qoder CN、WorkBuddy、CodeBuddy、GitHub Copilot、VS Code Agent Host、Cline、Roo Code、Kilo Code、Continue、Kiro、OpenCode、Qwen Code、Goose、Aider、Cherry Studio、AnythingLLM、LM Studio、Ollama、Zed、Augment、通义灵码、MarsCode、文心快码、CodeMoss、`.agents` 共享 Skill 仓库、Skills Manager、CC Switch 等；
-- **精准发现策略与手动目录审计**：自动识别未列入清单的新兴智能体，过滤空壳、纯日志残留卸载目录及普通业务项目仓库（不再把日常开发项目误纳入智能体清单）；如需审计特定代码仓库，可通过界面「添加目录」或环境变量 `AGENTSEC_PROJECT_ROOTS` 按需纳入；
+- **精准发现策略与智能目录识别**：自动识别未列入清单的新兴智能体，过滤空壳、纯日志残留卸载目录及普通业务项目仓库；通过界面「添加目录」手动添加自定义路径时，自动调用 `asset-discovery` 有界特征识别引擎对非标准命名/便携目录精准定型，并在父目录中自动拆出多个隐藏的真实智能体配置实例（同时排除 `fixtures`/`node_modules`/缓存噪音，且不误拆普通代码仓库）；
 - **全机态势总览（Posture Dashboard）**：首页汇总 **综合安全评分、已扫描应用、待处理高风险、可自动修复项** 4 项核心 KPI 与各应用风险分布；支持「全部扫描」与单应用重扫，批量扫描过程实时呈现进度。
 
 ### 2. 23 项分层静态、AST 与离线语义分析引擎
@@ -41,7 +41,7 @@ AgentSec Scanner 能够自动发现本机安装的各类 AI 编程智能体、�
   - **标准 API 鉴权与非敏感环境变量识别**：识别 `Authorization: Bearer` / `X-API-KEY`（含跨行 `headers` 变量）、OAuth 扫码登录轮询接口及 `*_ENDPOINT` / `*_URL` 等配置型环境变量，大幅压降常规 Skill 误报；
   - **AST 级路径与系统命令审计**：区分目录遍历 `os.listdir + os.path.join` 与真实外部请求路径穿越，区分日志字符串/临时目录清理与真实 `rm -rf /` / `sudo` 提权；
   - **压缩产物与宿主运行时隔离**：自动识别大型压缩 CLI/前端打包产物及宿主自带 `tree-sitter-*.wasm` / 文档预览器资产，避免跨函数短变量误连与孤立字节码误报；
-- **内置纯离线 ONNX 提示注入语义复核（`onnx-semantic-guard`）**：基于 `onnxruntime-node` 本地运行轻量级 BERT-small 提示注入分类模型（单次 ~2–5 ms，纯离线零外联），结合中英双语防御性文档上下文分析自动过滤安全指南/测试样例误报（模型未下载时自动安全降级，不影响其他 22 项引擎）；
+- **内置开箱即用的纯离线 ONNX 提示注入语义复核（`onnx-semantic-guard`）**：仓库直接交付经动态 INT8 量化压缩（约 27.6 MB，带 `manifest.json` SHA-256 完整性校验）的 BERT-small 提示注入分类权重，克隆后无需额外下载即可基于 `onnxruntime-node` 本地推理（单次 ~2–3 ms，纯离线零外联），结合中英双语防御性文档上下文分析自动过滤安全指南/测试样例误报；
 - **函数作用域污点流与跨文件多跳追踪**：函数级词法作用域隔离 + 哈希/脱敏净化器感知（`sha256` / `redact` / `len`）+ 多跳 `re-export` 跨模块污点追踪；
 - **多智能体配置与 TOML/JSONC 语义审计**：原生零依赖解析 Codex `config.toml`、Claude Code `settings.json` / `hooks`、OpenClaw `openclaw.json` / `exec-approvals.json` 及 IDE 宿主配置，检查网关暴露、沙箱关闭、`approval_policy = "never"`、`bypassPermissions`、宽泛 `Bash(*)` 白名单与全局自动审批；
 - **全形态 MCP 静态审计与运行态对账**：兼容 `mcpServers`、`mcp_servers`、VS Code `servers` 对象/数组、`context_servers` 与项目级配置，检测危险启动命令、未锁版本动态包（`npx`/`uvx`/`bunx`）、明文凭据、无 TLS 远程连接、超时缺失及工具投毒；支持对比静态声明与宿主观测状态，识别「停用但仍生效」「未声明却加载」等偏差；
@@ -75,14 +75,14 @@ AgentSec Scanner 能够自动发现本机安装的各类 AI 编程智能体、�
 - **SHA-256 指纹信任区**：支持按「单条规则 / 文件 / 整个技能目录」建立内容指纹白名单；一旦文件或技能被上游静默修改，信任自动失效并立刻恢复告警；
 - **历史扫描归档（最近 40 份）**：历史报告自动进入只读快照模式，防止基于过期报告误改当前配置。
 
-### 4. Cyber-Ops 双主题安全运维控制台
-- **双主题科技感视觉与原生字体排印**：支持通透浅色与深黑曜石 Cyber-Ops 双主题一键切换；针对 Windows / macOS 优化系统无衬线字体（Segoe UI Variable / Microsoft YaHei UI）与等宽代码字体回退，彻底避免中文字体回退错乱；
+### 4. 无边框现代化安全控制台与全功能设置中心
+- **无边框一体化桌面窗口与三态主题**：采用无边框原生标题栏融合设计，支持「浅色 / 跟随系统 / 深色」三态无缝切换，内嵌离线可变字体（Plus Jakarta Sans + Noto Sans SC + JetBrains Mono）与 15+ 主流智能体品牌矢量图标；
+- **全功能设置中心（5 大分区）**：支持快速/标准/深度三档扫描预设、单文件体积上限、目录/路径排除项白名单、内置规则开关目录、HTML/Markdown/SARIF/JSON 四格式脱敏报告导出、本机 Ollama 连通检测、增量扫描缓存清理与实时引擎自检；
 - **智能混合单视图研判台（Master-Detail）**：
   - 按 `高风险 / 中风险 / 低风险` 吸顶分区，**单条命中直接平铺直达、同规则多条命中自动归并折叠**，全列严格左对齐且隐藏多余英文规则 ID 噪音；
   - 列表直接标识「可修复」与「新」角标，右侧选中告警即自动内联展示**脱敏原文上下文与红线命中高亮**，支持一键复制路径/规则 ID 及在系统文件夹中定位；
   - **OWASP Top 10 交互下钻**：点击任意 OWASP 分布条形即可跳回研判台并自动过滤对应告警；
-  - **结构化资产台账与 23 项引擎透视**：台账按「子代理 / MCP 对账 / 扩展与 Skill / 未扫区域」卡片化呈现；分析引擎明细支持按「全部 / 有检出 / 降级或跳过」快速筛选；
-- **动态运行遥测栏**：顶栏与底部状态栏实时反映离线沙箱/增强策略状态、已扫资产覆盖率、规则包版本与本地引擎活跃状态。
+  - **结构化资产台账与 23 项引擎透视**：台账按「子代理 / MCP 对账 / 扩展与 Skill / 未扫区域」卡片化呈现；分析引擎明细支持按「全部 / 有检出 / 降级或跳过」快速筛选。
 
 **常用快捷键：**
 
@@ -137,14 +137,10 @@ Vue 3 Renderer（无 Node.js / 文件系统权限 · Cyber-Ops 双主题研判�
 # 1. （国内网络强烈建议）配置 Electron 二进制下载镜像
 $env:ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"
 
-# 2. 按锁文件安装依赖
+# 2. 按锁文件安装依赖（仓库已内置 27.6 MB INT8 离线 ONNX 权重，无需额外下载）
 npm ci
 
-# 3. （可选，推荐）拉取本地离线 ONNX 提示注入复核模型（约 110 MB；不下载也可正常运行，对应引擎自动降级）
-# 国内网络可先设置镜像：$env:HF_ENDPOINT="https://hf-mirror.com"
-npm run download:model
-
-# 4. 构建 Worker + 临时密钥签名深度插件，并启动 Electron 桌面客户端
+# 3. 构建 Worker + 临时密钥签名深度插件 + 校验 ONNX 完整性，并启动 Electron 桌面客户端
 npm run start
 ```
 
@@ -154,13 +150,10 @@ npm run start
 # 1. （可选，国内网络建议配置镜像）
 export ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"
 
-# 2. 安装依赖
+# 2. 安装依赖（仓库已内置 27.6 MB INT8 离线 ONNX 权重，clone 后开箱即用）
 npm ci
 
-# 3. （可选，推荐）拉取本地离线 ONNX 提示注入复核模型（国内网络可加 HF_ENDPOINT=https://hf-mirror.com）
-npm run download:model
-
-# 4. 构建并启动桌面客户端
+# 3. 构建并启动桌面客户端
 npm run start
 ```
 
@@ -204,7 +197,7 @@ npm run dev:web
 | `npm run typecheck` | 执行 `vue-tsc --noEmit` 全量 TypeScript / Vue 模板类型检查 |
 | `npm run test` | 运行 Vitest 单元测试、语义回归与开源规则集成测试套件 |
 | `npm run benchmark:quality` | 运行 33 组正/负标注样例检测质量基准（当前基线：Precision 100% / Recall 100% / FPR 0%） |
-| `npm run download:model` | 拉取本地离线 ONNX 提示注入复核模型至 `models/prompt-injection-onnx/`（支持 `HF_ENDPOINT` 镜像） |
+| `npm run download:model` | 校验内置 INT8 ONNX 模型完整性；传入 `-- --fp32` 可按需下载完整 FP32 权重（自动支持国内镜像回退与 SHA-256 校验） |
 | `npm run audit:security` | 运行 Electron 安全基线静态审计脚本 |
 | `npm run build:worker` | 单独构建 `dist-worker/worker.cjs` 并生成 Ed25519 签名绑定的深度插件 |
 | `npm run build:renderer` | 单独构建 Vue 3 渲染层静态资源 |
@@ -224,7 +217,8 @@ agentsec-scanner/
 │   ├── preload/              # contextBridge 最小权限 IPC 桥接
 │   ├── shared/               # 跨进程 TypeScript 契约与 Zod Schema 校验
 │   ├── worker/               # Sidecar Worker 核心引擎
-│   │   ├── asset-discovery/  # 38+ 智能体适配器、启发式发现与目录遍历引擎
+│   │   ├── discovery.ts      # 38+ 智能体一等适配器、启发式发现与手动目录多实例注册
+│   │   ├── asset-discovery/  # 有界目录遍历与离线特征识别引擎（已接入「添加目录」多实例识别与 test:traversal CLI）
 │   │   ├── ast-engine.ts     # 多语言 Tree-sitter WASM AST 引擎（反混淆/鉴权识别/作用域污点/跨文件摘要）
 │   │   ├── onnx-semantic-guard.ts # 内置纯离线 ONNX 提示注入语义分类与双语防御语境复核
 │   │   ├── scanner.ts        # 静态规则、AST/污点流、归档/记忆库与关联扫描调度
@@ -254,6 +248,7 @@ agentsec-scanner/
 
 ## 开源致谢与设计文档
 
+- 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 第三方开源规则与架构致谢：[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 - 交互式执行流程图：[docs/execution-flow.html](docs/execution-flow.html)
 - Worker 运行时架构决策：[docs/adr/0001-worker-runtime.md](docs/adr/0001-worker-runtime.md)
