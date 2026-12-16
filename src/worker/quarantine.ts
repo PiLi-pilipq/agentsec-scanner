@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+import type { InternalTarget } from './discovery';
+import { isPathInsideRoot, normalizeLogicalPath, resolveTargetScope } from './target-paths';
+
 export interface QuarantineTargetResolution {
   kind: 'skill' | 'file';
   sourceAbs: string;
@@ -22,9 +25,9 @@ interface ManifestFileEntry {
   sha256: string;
 }
 
-const MAX_QUARANTINE_FILES = 500;
+const MAX_QUARANTINE_FILES = 5_000;
 const MAX_SINGLE_QUARANTINE_FILE_BYTES = 64 * 1024 * 1024;
-const MAX_TOTAL_QUARANTINE_BYTES = 128 * 1024 * 1024;
+const MAX_TOTAL_QUARANTINE_BYTES = 256 * 1024 * 1024;
 
 const PROTECTED_DIR_NAMES = new Set([
   'skills',
@@ -52,25 +55,26 @@ const PROTECTED_DIR_NAMES = new Set([
   'mcp',
 ]);
 
-const normalizePosix = (value: string): string => value.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+const PROTECTED_ROOT_CONFIG_FILES = new Set([
+  'settings.json',
+  'settings.jsonc',
+  '.claude.json',
+  'claude_desktop_config.json',
+  'config.toml',
+  'openclaw.json',
+  'opencode.json',
+  'opencode.jsonc',
+  'mcp.json',
+  'mcp_config.json',
+  '.mcp.json',
+  'agent-host-config.json',
+  'exec-approvals.json',
+  'agents.md',
+  'claude.md',
+]);
 
-const isPathStrictlyInside = (parentDir: string, candidate: string): boolean => {
-  const normalizedParent = `${path.resolve(parentDir)}${path.sep}`;
-  const normalizedCandidate = path.resolve(candidate);
-  return normalizedCandidate !== path.resolve(parentDir)
-    && `${normalizedCandidate}${path.sep}`.startsWith(normalizedParent);
-};
-
-const validateRelativePath = (relativePath: string): void => {
-  const trimmed = relativePath.trim();
-  if (!trimmed || trimmed.startsWith('[') || path.isAbsolute(trimmed)) {
-    throw new Error('该风险项属于跨目录或虚拟上下文路径，为保障安全不支持直接隔离。');
-  }
-  const normalized = trimmed.replaceAll('\\', '/');
-  if (normalized.split('/').some((seg) => seg === '..')) {
-    throw new Error('目标路径包含非法上级跳转，已拒绝隔离操作。');
-  }
-};
+const isPathStrictlyInside = (parentDir: string, candidate: string): boolean =>
+  isPathInsideRoot(parentDir, candidate, false);
 
 const collectFileEntries = async (
   rootPath: string,
@@ -146,12 +150,15 @@ const hasSkillMarker = async (dirPath: string): Promise<boolean> => {
 };
 
 export async function resolveSkillQuarantineDir(
-  targetRoot: string,
+  targetOrRoot: InternalTarget | string,
   findingRelativePath: string,
 ): Promise<QuarantineTargetResolution> {
-  validateRelativePath(findingRelativePath);
-  const canonicalRoot = await realpath(targetRoot);
-  const resolvedFinding = path.resolve(canonicalRoot, findingRelativePath);
+  const scope = await resolveTargetScope(targetOrRoot, findingRelativePath);
+  if (scope.kind === 'companion') {
+    throw new Error('伴随全局配置文件不支持整目录隔离操作。');
+  }
+  const canonicalRoot = scope.rootAbs;
+  const resolvedFinding = path.resolve(canonicalRoot, scope.innerRelativePath);
   if (!isPathStrictlyInside(canonicalRoot, resolvedFinding)) {
     throw new Error('目标路径超出智能体目录，已拒绝隔离操作。');
   }
@@ -175,7 +182,7 @@ export async function resolveSkillQuarantineDir(
   }
 
   if (!skillDir) {
-    const posixRel = normalizePosix(findingRelativePath);
+    const posixRel = normalizeLogicalPath(scope.innerRelativePath);
     const match = /^((?:.+\/)?(?:skills?|skill-src|buddy-skill-store)\/([^/]+))(?:\/|$)/i.exec(posixRel);
     const matchedRoot = match?.[1];
     const matchedName = match?.[2];
@@ -192,6 +199,11 @@ export async function resolveSkillQuarantineDir(
     throw new Error('该文件不在独立的技能子目录内，为避免误隔离其他配置已拒绝整目录隔离。');
   }
 
+  const innerSkillRel = normalizeLogicalPath(path.relative(canonicalRoot, skillDir));
+  if (/(?:^|\/)(?:skills\/\.system|builtin\/skills)(?:\/|$)/i.test(innerSkillRel)) {
+    throw new Error('内置系统技能目录受保护，不支持隔离操作。');
+  }
+
   const baseName = path.basename(skillDir).toLowerCase();
   if (PROTECTED_DIR_NAMES.has(baseName)) {
     throw new Error(`目录“${path.basename(skillDir)}”属于受保护的系统或集合目录，已拒绝整目录隔离。`);
@@ -206,18 +218,21 @@ export async function resolveSkillQuarantineDir(
   return {
     kind: 'skill',
     sourceAbs: skillDir,
-    sourceRelativePath: normalizePosix(path.relative(canonicalRoot, skillDir)),
+    sourceRelativePath: `${scope.displayPrefix}${innerSkillRel}`,
     fileCount: entries.length,
   };
 }
 
 export async function resolveFileQuarantineTarget(
-  targetRoot: string,
+  targetOrRoot: InternalTarget | string,
   findingRelativePath: string,
 ): Promise<QuarantineTargetResolution> {
-  validateRelativePath(findingRelativePath);
-  const canonicalRoot = await realpath(targetRoot);
-  const resolvedFinding = path.resolve(canonicalRoot, findingRelativePath);
+  const scope = await resolveTargetScope(targetOrRoot, findingRelativePath);
+  if (scope.kind === 'companion') {
+    throw new Error('核心伴随配置文件受保护，不支持移入隔离区。');
+  }
+  const canonicalRoot = scope.rootAbs;
+  const resolvedFinding = path.resolve(canonicalRoot, scope.innerRelativePath);
   if (!isPathStrictlyInside(canonicalRoot, resolvedFinding)) {
     throw new Error('隔离目标超出智能体目录，已拒绝操作。');
   }
@@ -230,10 +245,16 @@ export async function resolveFileQuarantineTarget(
     throw new Error('隔离目标超出智能体目录，已拒绝操作。');
   }
 
+  const baseLower = path.basename(canonicalFinding).toLowerCase();
+  if (PROTECTED_ROOT_CONFIG_FILES.has(baseLower)) {
+    throw new Error(`核心宿主配置文件“${path.basename(canonicalFinding)}”受保护，不支持整文件隔离。`);
+  }
+
+  const innerRel = normalizeLogicalPath(path.relative(canonicalRoot, canonicalFinding));
   return {
     kind: 'file',
     sourceAbs: canonicalFinding,
-    sourceRelativePath: normalizePosix(path.relative(canonicalRoot, canonicalFinding)),
+    sourceRelativePath: `${scope.displayPrefix}${innerRel}`,
     fileCount: 1,
   };
 }
@@ -305,15 +326,18 @@ export async function moveToQuarantine(
 }
 
 export async function restoreFromQuarantine(
-  targetRoot: string,
+  targetOrRoot: InternalTarget | string,
   sourceRelativePath: string,
   quarantinePath: string,
   expectedManifestHash: string,
   kind: 'skill' | 'file',
 ): Promise<void> {
-  validateRelativePath(sourceRelativePath);
-  const canonicalRoot = await realpath(targetRoot);
-  const destinationAbs = path.resolve(canonicalRoot, sourceRelativePath);
+  const scope = await resolveTargetScope(targetOrRoot, sourceRelativePath);
+  if (scope.kind === 'companion') {
+    throw new Error('伴随全局配置不支持隔离区还原。');
+  }
+  const canonicalRoot = scope.rootAbs;
+  const destinationAbs = path.resolve(canonicalRoot, scope.innerRelativePath);
   if (!isPathStrictlyInside(canonicalRoot, destinationAbs)) {
     throw new Error('还原目标超出智能体目录，已拒绝操作。');
   }

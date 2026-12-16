@@ -203,12 +203,13 @@ const scanResultSchema = z.object({
   inventory: assetInventorySchema.optional(),
 });
 
-const remediationActionKindSchema = z.enum(['chmod', 'config', 'sanitize', 'mcp-disable', 'quarantine']);
+const remediationActionKindSchema = z.enum(['chmod', 'config', 'sanitize', 'mcp-disable', 'quarantine', 'mixed']);
 
 const remediationRecipeIdSchema = z.enum([
   'tighten-file-permissions',
   'disable-mcp-server',
   'add-mcp-timeout',
+  'redact-mcp-secrets',
   'strip-unicode-poisoning',
   'harden-json-config',
   'harden-toml-config',
@@ -380,7 +381,7 @@ const remediationTransactionSchema = z.object({
   planId: planIdSchema,
   targetId: targetIdSchema,
   createdAt: timestampSchema,
-  status: z.enum(['applied', 'rolled_back', 'failed']),
+  status: z.enum(['applied', 'rolled_back', 'purged', 'failed']),
   actionKind: remediationActionKindSchema.optional(),
   changedCount: z.number().int().nonnegative(),
   message: z.string().min(1).max(2_000),

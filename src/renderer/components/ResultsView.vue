@@ -42,6 +42,7 @@ const props = defineProps<{
   result: ScanResult;
   suppressedIds: readonly string[];
   isHistoricalSnapshot?: boolean;
+  modalOpen?: boolean;
   busy: boolean;
   query: string;
   lastFixFeedback: FixClosureFeedback | null;
@@ -69,6 +70,7 @@ const recipeActionLabels: Record<string, string> = {
   'tighten-file-permissions': '收紧权限',
   'strip-unicode-poisoning': '清除隐写字符',
   'add-mcp-timeout': '补全超时保护',
+  'redact-mcp-secrets': '改用环境变量',
   'harden-json-config': '加固配置',
   'harden-toml-config': '加固配置',
   'remove-dangerous-hook': '移除危险 Hook',
@@ -209,6 +211,7 @@ const handleOutsidePointerDown = (event: PointerEvent): void => {
 };
 
 const handleTriageKeydown = (event: KeyboardEvent): void => {
+  if (props.modalOpen) return;
   if (event.key === 'Escape' && trustMenuOpen.value) {
     trustMenuOpen.value = false;
     return;
@@ -314,11 +317,23 @@ const activeCounts = computed(() => ({
   actionable: riskFindings.value.filter((f) => Boolean(f.recipeId)).length,
 }));
 
-const isSkillScopedPath = (relativePath: string): boolean =>
-  /(?:^|\/)(?:skills?|skill-src|buddy-skill-store)\/(?:\.[^/]+\/[^/]+|[^/.][^/]*)(?:\/|$)/i.test(relativePath);
+const stripRootTag = (relativePath: string): string =>
+  relativePath.replace(/^\[[^\]]+\]\//, '');
 
-const canFingerprintTrust = (finding: Finding): boolean =>
-  Boolean(finding.evidence.relativePath) && !finding.evidence.relativePath.startsWith('[');
+const isSkillScopedPath = (relativePath: string): boolean => {
+  const inner = stripRootTag(relativePath);
+  if (/(?:^|\/)(?:skills\/\.system|builtin\/skills)\//i.test(inner)) return false;
+  return /(?:^|\/)(?:skills?|skill-src|buddy-skill-store)\/(?:\.[^/]+\/[^/]+|[^/.][^/]*)(?:\/|$)/i.test(inner);
+};
+
+const canFingerprintTrust = (finding: Finding): boolean => {
+  const rel = finding.evidence.relativePath?.trim() ?? '';
+  if (!rel) return false;
+  if (rel.startsWith('[')) {
+    return /^\[[^\]]+\]\/.+$/.test(rel);
+  }
+  return true;
+};
 
 const securityScore = computed(() => computeSecurityScore(props.result, props.suppressedIds));
 

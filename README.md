@@ -65,10 +65,11 @@ AgentSec Scanner 能够自动发现本机安装的各类 AI 编程智能体、�
 | `strip-unicode-poisoning` | 清除隐形 Unicode Tag / 双向控制符等隐写投毒字符 | 无感安全修复（默认勾选） |
 | `add-mcp-timeout` | 为缺少超时保护的 MCP 配置补全合理超时参数 | 无感安全修复（默认勾选） |
 | `tighten-file-permissions` | 收紧敏感配置文件与凭据的 POSIX 权限（Windows 如实降级） | 无感安全修复（默认勾选） |
-| `harden-json-config` / `harden-toml-config` | 加固高危审批策略、关闭危险旁路选项 | 需用户确认后按需勾选 |
+| `harden-json-config` / `harden-toml-config` | 加固高危审批策略与敏感工具放行（保留原缩进与 JSONC/TOML 注释） | 需用户确认后按需勾选 |
+| `redact-mcp-secrets` | 将 MCP 明文凭据脱敏替换为环境变量占位符（自动适配 VS Code / 标准 / TOML 语法） | 需用户确认后按需勾选 |
 | `remove-dangerous-hook` | 移除存在命令注入/越权风险的危险 Hook | 需用户确认后按需勾选 |
-| `disable-mcp-server` | 安全停用存在严重风险的指定 MCP 服务 | 需用户确认后按需勾选 |
-| `quarantine-skill` / `quarantine-file` | 将高危技能目录或可疑文件移入本地隔离区（不永久删除） | 需用户确认后按需勾选 |
+| `disable-mcp-server` | 安全停用高危或投毒 MCP 服务（自动适配 `disabled: true` / OpenCode & TOML `enabled: false`） | 需用户确认后按需勾选 |
+| `quarantine-skill` / `quarantine-file` | 将高危技能目录或可疑文件移入本地隔离区（不永久删除，支持多配置根） | 需用户确认后按需勾选 |
 
 - **本地隔离区**：记录完整原路径、文件数与 SHA-256 清单，支持「还原并加入信任」「仅还原」以及带二次确认防误触的「彻底删除」；
 - **SHA-256 指纹信任区**：支持按「单条规则 / 文件 / 整个技能目录」建立内容指纹白名单；一旦文件或技能被上游静默修改，信任自动失效并立刻恢复告警；

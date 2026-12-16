@@ -136,6 +136,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           :result="scanner.scanResult.value"
           :suppressed-ids="scanner.suppressedIds.value"
           :is-historical-snapshot="scanner.isHistoricalSnapshot.value"
+          :modal-open="Boolean(scanner.pendingBatch.value || scanner.pendingRemediation.value || scanner.pendingMcpDisable.value)"
           :busy="scanner.busy.value"
           :query="searchQuery"
           :last-fix-feedback="scanner.lastFixFeedback.value"

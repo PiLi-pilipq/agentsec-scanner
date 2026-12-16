@@ -5,18 +5,29 @@ import path from 'node:path';
 import type { Finding, TrustEntry, TrustScope } from '../shared/contracts';
 import type { InternalTarget } from './discovery';
 import { resolveSkillQuarantineDir } from './quarantine';
+import { isPathInsideRoot, normalizeLogicalPath, resolveTargetScope } from './target-paths';
 
 const MAX_SINGLE_TRUST_FILE_BYTES = 64 * 1024 * 1024;
-const MAX_TOTAL_TRUST_BYTES = 128 * 1024 * 1024;
+const MAX_TOTAL_TRUST_BYTES = 256 * 1024 * 1024;
+const MAX_TRUST_DIRECTORY_FILES = 10_000;
 
-const normalizePosix = (value: string): string => value.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+const IGNORED_TRUST_DIR_NAMES = new Set([
+  '.git',
+  'node_modules',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.cache',
+]);
 
-const isPathInside = (parentDir: string, candidate: string): boolean => {
-  const normalizedParent = `${path.resolve(parentDir)}${path.sep}`;
-  const normalizedCandidate = path.resolve(candidate);
-  return normalizedCandidate === path.resolve(parentDir)
-    || `${normalizedCandidate}${path.sep}`.startsWith(normalizedParent);
-};
+const IGNORED_TRUST_FILE_NAMES = new Set([
+  '.ds_store',
+  'thumbs.db',
+  'desktop.ini',
+]);
 
 const hashDirectoryManifest = async (dirPath: string): Promise<string> => {
   const entries: Array<{ rel: string; size: number; sha256: string }> = [];
@@ -25,6 +36,9 @@ const hashDirectoryManifest = async (dirPath: string): Promise<string> => {
     const items = await readdir(current, { withFileTypes: true });
     items.sort((a, b) => a.name.localeCompare(b.name));
     for (const item of items) {
+      const lowerName = item.name.toLowerCase();
+      if (item.isDirectory() && IGNORED_TRUST_DIR_NAMES.has(lowerName)) continue;
+      if (item.isFile() && IGNORED_TRUST_FILE_NAMES.has(lowerName)) continue;
       const fullPath = path.join(current, item.name);
       const rel = prefix ? `${prefix}/${item.name}` : item.name;
       const stats = await lstat(fullPath);
@@ -34,11 +48,11 @@ const hashDirectoryManifest = async (dirPath: string): Promise<string> => {
         await walk(fullPath, rel);
       } else if (stats.isFile()) {
         if (stats.size > MAX_SINGLE_TRUST_FILE_BYTES) {
-          throw new Error(`技能目录内文件体积超过 64 MiB（${rel}），无法计算信任指纹。`);
+          throw new Error(`目录内文件体积超过 64 MiB（${rel}），无法计算信任指纹。`);
         }
         totalBytes += stats.size;
         if (totalBytes > MAX_TOTAL_TRUST_BYTES) {
-          throw new Error('技能目录总体积超过 128 MiB，无法计算信任指纹。');
+          throw new Error('目录总体积超过 128 MiB，无法计算信任指纹。');
         }
         entries.push({
           rel,
@@ -46,8 +60,8 @@ const hashDirectoryManifest = async (dirPath: string): Promise<string> => {
           sha256: createHash('sha256').update(await readFile(fullPath)).digest('hex'),
         });
       }
-      if (entries.length > 500) {
-        throw new Error('技能目录文件过多，无法计算可信指纹。');
+      if (entries.length > MAX_TRUST_DIRECTORY_FILES) {
+        throw new Error('目录包含文件过多，无法计算可信指纹。');
       }
     }
   };
@@ -57,17 +71,17 @@ const hashDirectoryManifest = async (dirPath: string): Promise<string> => {
 };
 
 export async function computeTrustFingerprint(
-  targetRoot: string,
+  targetOrRoot: InternalTarget | string,
   relativePath: string,
   scope: TrustScope,
 ): Promise<{ contentHash: string; normalizedRelativePath: string }> {
-  const trimmed = relativePath.trim();
-  if (!trimmed || trimmed.startsWith('[') || path.isAbsolute(trimmed)) {
-    throw new Error('该路径属于虚拟或跨目录上下文，暂不支持按文件指纹加入信任区。');
+  const trimmed = normalizeLogicalPath(relativePath);
+  if (!trimmed) {
+    throw new Error('该告警没有关联的有效路径，无法计算指纹。');
   }
 
   if (scope === 'skill') {
-    const skillDir = await resolveSkillQuarantineDir(targetRoot, trimmed);
+    const skillDir = await resolveSkillQuarantineDir(targetOrRoot, trimmed);
     const contentHash = await hashDirectoryManifest(skillDir.sourceAbs);
     return {
       contentHash,
@@ -75,27 +89,54 @@ export async function computeTrustFingerprint(
     };
   }
 
-  const canonicalRoot = await realpath(targetRoot);
-  const resolved = path.resolve(canonicalRoot, trimmed);
-  if (!isPathInside(canonicalRoot, resolved)) {
+  const targetScope = await resolveTargetScope(targetOrRoot, trimmed);
+  if (targetScope.kind === 'companion' && targetScope.companionFileAbs) {
+    const stats = await lstat(targetScope.companionFileAbs);
+    if (!stats.isFile() || stats.isSymbolicLink()) {
+      throw new Error('伴随配置文件不是常规文件，已拒绝计算指纹。');
+    }
+    if (stats.size > MAX_SINGLE_TRUST_FILE_BYTES) {
+      throw new Error('信任目标文件超过 64 MiB 上限，无法计算指纹。');
+    }
+    const contentHash = createHash('sha256').update(await readFile(targetScope.companionFileAbs)).digest('hex');
+    return {
+      contentHash,
+      normalizedRelativePath: targetScope.logicalRelativePath,
+    };
+  }
+
+  const canonicalRoot = targetScope.rootAbs;
+  const resolved = path.resolve(canonicalRoot, targetScope.innerRelativePath);
+  if (!isPathInsideRoot(canonicalRoot, resolved, true)) {
     throw new Error('信任目标超出智能体目录，已拒绝操作。');
   }
   const linkStats = await lstat(resolved);
-  if (linkStats.isSymbolicLink() || !linkStats.isFile()) {
-    throw new Error('仅支持对常规文件计算 SHA-256 指纹，已拒绝符号链接或目录。');
+  if (linkStats.isSymbolicLink()) {
+    throw new Error('不支持对符号链接计算信任指纹。');
   }
   const canonicalTarget = await realpath(resolved);
-  if (!isPathInside(canonicalRoot, canonicalTarget)) {
+  if (!isPathInsideRoot(canonicalRoot, canonicalTarget, true)) {
     throw new Error('信任目标通过符号链接超出智能体目录，已拒绝操作。');
+  }
+
+  const innerRel = normalizeLogicalPath(path.relative(canonicalRoot, canonicalTarget));
+  const normalizedRelativePath = innerRel
+    ? `${targetScope.displayPrefix}${innerRel}`
+    : targetScope.logicalRelativePath;
+
+  if (linkStats.isDirectory()) {
+    const contentHash = await hashDirectoryManifest(canonicalTarget);
+    return { contentHash, normalizedRelativePath };
+  }
+
+  if (!linkStats.isFile()) {
+    throw new Error('仅支持对常规文件或目录计算 SHA-256 指纹。');
   }
   if (linkStats.size > MAX_SINGLE_TRUST_FILE_BYTES) {
     throw new Error('信任目标文件超过 64 MiB 上限，无法计算指纹。');
   }
   const contentHash = createHash('sha256').update(await readFile(canonicalTarget)).digest('hex');
-  return {
-    contentHash,
-    normalizedRelativePath: normalizePosix(path.relative(canonicalRoot, canonicalTarget)),
-  };
+  return { contentHash, normalizedRelativePath };
 }
 
 export class TrustStore {
@@ -122,7 +163,7 @@ export class TrustStore {
     ruleId?: string;
   }): Promise<TrustEntry> {
     const { contentHash, normalizedRelativePath } = await computeTrustFingerprint(
-      input.target.rootPath,
+      input.target,
       input.relativePath,
       input.scope,
     );
@@ -163,7 +204,7 @@ export class TrustStore {
       const previousNote = entry.statusNote;
       try {
         const { contentHash } = await computeTrustFingerprint(
-          target.rootPath,
+          target,
           entry.relativePath,
           entry.scope,
         );
@@ -179,7 +220,7 @@ export class TrustStore {
         const code = (error as NodeJS.ErrnoException | undefined)?.code;
         if (code === 'ENOENT' || (error instanceof Error && /不存在|不在独立/.test(error.message))) {
           entry.status = 'stale';
-          entry.statusNote = '原路径文件或目录已不存在，可点击“清除失效项”自动清理。';
+          entry.statusNote = '原路径文件或目录已不存在，可点击“清理失效记录”自动清理。';
         } else {
           entry.status = 'stale';
           entry.statusNote = error instanceof Error ? error.message : '原路径当前不可读取。';
@@ -205,7 +246,7 @@ export class TrustStore {
     let suppressedCount = 0;
 
     for (const finding of findings) {
-      const rel = normalizePosix(finding.evidence.relativePath);
+      const rel = normalizeLogicalPath(finding.evidence.relativePath);
       const trusted = activeEntries.some((entry) => {
         if (entry.status !== 'active') return false;
         if (entry.scope === 'finding') {

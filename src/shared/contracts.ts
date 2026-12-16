@@ -204,6 +204,7 @@ export type RemediationRecipeId =
   | 'tighten-file-permissions'
   | 'disable-mcp-server'
   | 'add-mcp-timeout'
+  | 'redact-mcp-secrets'
   | 'strip-unicode-poisoning'
   | 'harden-json-config'
   | 'harden-toml-config'
@@ -211,7 +212,7 @@ export type RemediationRecipeId =
   | 'quarantine-skill'
   | 'quarantine-file';
 
-export type RemediationActionKind = 'chmod' | 'config' | 'sanitize' | 'mcp-disable' | 'quarantine';
+export type RemediationActionKind = 'chmod' | 'config' | 'sanitize' | 'mcp-disable' | 'quarantine' | 'mixed';
 
 export interface RemediationDiffLine {
   kind: 'context' | 'remove' | 'add';
@@ -360,7 +361,7 @@ export interface RemediationTransaction {
   planId: string;
   targetId: string;
   createdAt: string;
-  status: 'applied' | 'rolled_back' | 'failed';
+  status: 'applied' | 'rolled_back' | 'purged' | 'failed';
   actionKind?: RemediationActionKind;
   changedCount: number;
   message: string;

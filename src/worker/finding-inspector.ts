@@ -1,9 +1,10 @@
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import * as zlib from 'node:zlib';
 
 import type { FindingPreview, FindingPreviewLine, ScanResult } from '../shared/contracts';
 import type { InternalTarget } from './discovery';
+import { resolveContainedTargetFile } from './target-paths';
 
 const MAX_PREVIEW_FILE_BYTES = 2 * 1024 * 1024;
 const COMPRESSED_TEXT_LOG_RE = /\.(?:jsonl?|log|txt|md)\.(?:zst|gz)$/i;
@@ -22,28 +23,6 @@ const SECRET_REDACTION_PATTERNS: readonly RegExp[] = [
   /((?:api[_-]?key|access[_-]?token|bearer[_-]?token|auth[_-]?token|secret|password)\s*["':=]+\s*["']?)([A-Za-z0-9_./+=-]{8,})(["']?)/gi,
 ];
 
-const ensureContainedFile = async (rootDir: string, candidatePath: string): Promise<string> => {
-  const resolvedRoot = path.resolve(rootDir);
-  const resolvedCandidate = path.resolve(candidatePath);
-  const normalizedRoot = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
-  if (resolvedCandidate !== resolvedRoot && !resolvedCandidate.startsWith(normalizedRoot)) {
-    throw new Error('目标文件超出智能体目录范围，已拒绝访问。');
-  }
-  const [canonicalRoot, canonicalTarget] = await Promise.all([
-    realpath(resolvedRoot),
-    realpath(resolvedCandidate),
-  ]);
-  const normalizedCanonicalRoot = canonicalRoot.endsWith(path.sep) ? canonicalRoot : `${canonicalRoot}${path.sep}`;
-  if (canonicalTarget !== canonicalRoot && !canonicalTarget.startsWith(normalizedCanonicalRoot)) {
-    throw new Error('目标文件通过符号链接超出智能体目录范围，已拒绝访问。');
-  }
-  const stats = await lstat(canonicalTarget);
-  if (!stats.isFile()) {
-    throw new Error('目标路径不是可预览的普通文件。');
-  }
-  return canonicalTarget;
-};
-
 /**
  * Resolves a finding's relativePath to a verified absolute path inside the target's
  * primary root, declared additional roots, or declared companion files.
@@ -52,32 +31,7 @@ export async function resolveSafeFindingPath(
   target: InternalTarget,
   relativePath: string,
 ): Promise<string> {
-  const normalized = relativePath.replaceAll('\\', '/').trim();
-  if (!normalized) throw new Error('该告警没有对应的文件路径。');
-
-  for (const companionPath of target.companionFiles ?? []) {
-    const base = path.basename(companionPath);
-    if (normalized === base || normalized === `[companion]/${base}`) {
-      const canonical = await realpath(companionPath);
-      const stats = await lstat(canonical);
-      if (!stats.isFile()) throw new Error('伴随配置文件不可访问。');
-      return canonical;
-    }
-  }
-
-  for (const extra of target.additionalRoots ?? []) {
-    const prefix = `[${extra.label}]/`;
-    if (normalized.startsWith(prefix)) {
-      const innerRel = normalized.slice(prefix.length);
-      return ensureContainedFile(extra.rootPath, path.join(extra.rootPath, innerRel));
-    }
-  }
-
-  if (normalized.startsWith('[') || path.isAbsolute(normalized)) {
-    throw new Error('无法安全定位该虚拟或外部路径。');
-  }
-
-  return ensureContainedFile(target.rootPath, path.join(target.rootPath, normalized));
+  return resolveContainedTargetFile(target, relativePath);
 }
 
 const inferAnchorLine = (lines: readonly string[], selector: string | undefined): number | undefined => {

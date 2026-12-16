@@ -58,6 +58,7 @@ import {
 } from './mcp-reconcile';
 import { runOsvSupplyChainScan } from './osv-scanner';
 import { inferStandards } from './owasp-taxonomy';
+import { parseJsoncDocument } from './jsonc-patch';
 import { resolveFindingRecipe } from './remediation-recipes';
 import {
   closeSharedScanCache,
@@ -1510,14 +1511,15 @@ const addDrafts = (
   seen: Set<string>,
   trackers: AnalyzerTracker[],
   trackerId: string,
-  isStrictJson = true,
+  isEditableJsonLike = true,
+  skillRoots: readonly string[] = [],
 ): void => {
   const analyzer = trackers.find((item) => item.id === trackerId);
   for (const draft of drafts) {
     const key = `${draft.ruleId}:${draft.relativePath}:${draft.selector ?? ''}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const resolved = resolveFindingRecipe(trackerId, draft, isStrictJson);
+    const resolved = resolveFindingRecipe(trackerId, draft, isEditableJsonLike, skillRoots);
     const recipeId = resolved?.recipeId ?? draft.recipeId;
     const fixability = resolved?.fixability ?? draft.fixability ?? 'manual';
     findings.push({
@@ -2049,8 +2051,8 @@ export async function scanTarget(
           ruleId: 'PERM-001', severity: 'medium', category: 'configuration', title: '敏感配置文件的访问权限过宽',
           explanation: '同一台设备上的其他账户可能读取该文件。', recommendation: '将文件访问权限限制为仅当前用户可读写。',
           relativePath, selector: 'filesystem.permissions', summary: '检测到 group 或 other 账户可访问该文件。',
-          fixability: withinPrimaryRoot ? 'safe' : 'manual',
-          ...(withinPrimaryRoot ? { recipeId: 'tighten-file-permissions' } : {}),
+          fixability: 'safe',
+          recipeId: 'tighten-file-permissions',
         }], findings, seen, analyzers, 'filesystem-permissions');
         if (process.platform === 'win32') {
           permissionAnalyzer.status = 'degraded';
@@ -2086,7 +2088,7 @@ export async function scanTarget(
           }
         }
         for (const d of cachedEntry.drafts) {
-          addDrafts([d.draft], findings, seen, analyzers, d.trackerId, d.isStrictJson);
+          addDrafts([d.draft], findings, seen, analyzers, d.trackerId, d.isStrictJson, skillRoots);
         }
         if (cachedEntry.snippet) snippetsByPath.set(relativePath, cachedEntry.snippet);
         if (cachedEntry.skipReason) addSkip(inventory.skipped, cachedEntry.skipReason);
@@ -2109,12 +2111,12 @@ export async function scanTarget(
         drafts: [],
         analyzerBumps: [],
       };
-      const recordDrafts = (drafts: FindingDraft[], trackerId: string, isStrictJson = true): void => {
+      const recordDrafts = (drafts: FindingDraft[], trackerId: string, isEditableJsonLike = true): void => {
         if (drafts.length === 0) return;
-        addDrafts(drafts, findings, seen, analyzers, trackerId, isStrictJson);
+        addDrafts(drafts, findings, seen, analyzers, trackerId, isEditableJsonLike, skillRoots);
         if (shouldCacheMiss) {
           for (const draft of drafts) {
-            cacheRecord.drafts.push({ trackerId, isStrictJson, draft });
+            cacheRecord.drafts.push({ trackerId, isStrictJson: isEditableJsonLike, draft });
           }
         }
       };
@@ -2383,9 +2385,10 @@ export async function scanTarget(
 
         if (configPath || mcpPath) {
           let data: unknown;
-          let strictJson = !filePath.toLowerCase().endsWith('.json');
-          if (filePath.toLowerCase().endsWith('.json')) {
-            try { JSON.parse(content); strictJson = true; } catch { strictJson = false; }
+          const lowerFile = filePath.toLowerCase();
+          let editableJsonLike = !(lowerFile.endsWith('.json') || lowerFile.endsWith('.jsonc'));
+          if (lowerFile.endsWith('.json') || lowerFile.endsWith('.jsonc')) {
+            try { parseJsoncDocument(content); editableJsonLike = true; } catch { editableJsonLike = false; }
           }
           try { data = parseStructuredConfig(content, filePath); }
           catch {
@@ -2412,7 +2415,7 @@ export async function scanTarget(
             const drafts = path.basename(filePath).toLowerCase().startsWith('exec-approvals')
               ? analyzeExecApprovals(data, relativePath)
               : analyzeMultiAgentConfig(data, relativePath);
-            recordDrafts(drafts, analyzer.id, strictJson);
+            recordDrafts(drafts, analyzer.id, editableJsonLike);
 
             const defaultPolicy = extractHostDefaultPolicy(data, relativePath);
             if (defaultPolicy) {
@@ -2479,7 +2482,7 @@ export async function scanTarget(
             }
             if (localMcpComponents.length > 0) cacheRecord.mcpComponents = localMcpComponents;
             if (localPinning.length > 0) cacheRecord.pinningArtifacts = localPinning;
-            recordDrafts(analyzeMcpConfig(data, relativePath, skillRoots, activeRulePack.rules), analyzer.id, strictJson);
+            recordDrafts(analyzeMcpConfig(data, relativePath, skillRoots, activeRulePack.rules), analyzer.id, editableJsonLike);
           }
         }
 
@@ -2517,7 +2520,7 @@ export async function scanTarget(
   const leastPrivilegeAnalyzer = analyzerById.get('skill-least-privilege')!;
   leastPrivilegeAnalyzer.objectsDiscovered = skillRoots.length;
   leastPrivilegeAnalyzer.objectsScanned = skillRoots.length;
-  addDrafts(leastPrivDrafts, findings, seen, analyzers, leastPrivilegeAnalyzer.id);
+  addDrafts(leastPrivDrafts, findings, seen, analyzers, leastPrivilegeAnalyzer.id, true, skillRoots);
 
   const supplyChainStaticAnalyzer = analyzerById.get('supply-chain-static')!;
   const allRelPaths = inventory.items.map((item) => item.relativePath);
@@ -2540,7 +2543,7 @@ export async function scanTarget(
   if (dataDir) {
     const drift = await analyzeRugPullDrift(target.summary.id, pinningArtifacts, dataDir);
     pinningAnalyzer.objectsScanned = drift.pinnedCount;
-    addDrafts(drift.findings, findings, seen, analyzers, pinningAnalyzer.id);
+    addDrafts(drift.findings, findings, seen, analyzers, pinningAnalyzer.id, true, skillRoots);
   } else {
     pinningAnalyzer.objectsScanned = 0;
   }
@@ -2603,7 +2606,7 @@ export async function scanTarget(
   addDrafts(deepResult.findings.map((finding) => ({
     ...finding,
     ...(finding.selector ? { selector: finding.selector } : {}),
-  })), findings, seen, analyzers, deep.id);
+  })), findings, seen, analyzers, deep.id, true, skillRoots);
 
   const mcpReconcileAnalyzer = analyzerById.get('mcp-runtime-reconcile')!;
   if (cliProbe) {
