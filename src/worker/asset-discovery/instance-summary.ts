@@ -15,8 +15,8 @@ export function assetUsage(asset: IdentifiedAsset): AssetUsage {
   if (parts.some((part) => ['.tmp', 'tmp', 'temp', '.temp', '.sandbox-bin'].includes(part))) return 'temporary';
   if (parts.some((part) => ['.cache', 'cache', 'caches'].includes(part))) return 'cache';
   if (parts.some((part) => ['marketplace', 'marketplaces', 'bundled-marketplaces'].includes(part))) return 'marketplace';
-  if (parts.length <= 1 && ['agent-directory', 'configuration', 'mcp', 'instruction'].includes(asset.kind)) return 'primary';
-  if (parts.some((part) => ['skills', 'memory', 'memories', 'rules', 'plugins'].includes(part))) return 'user-assets';
+  if (parts.length <= 1 && ['agent-directory', 'configuration', 'mcp', 'hook', 'instruction'].includes(asset.kind)) return 'primary';
+  if (parts.some((part) => ['skills', 'memory', 'memories', 'rules', 'steering', 'plugins', 'agents', 'hooks'].includes(part))) return 'user-assets';
   return 'other';
 }
 export function isBackgroundAsset(asset: IdentifiedAsset): boolean {
@@ -51,7 +51,7 @@ export function summarizeAgentInstances(assets: IdentifiedAsset[]): AgentInstanc
   const instances: AgentInstanceSummary[] = [];
   for (const [identity, list] of groups) {
     // Cached configs alone must not manufacture a user configuration instance.
-    if (!list.some((asset) => !isBackgroundAsset(asset) && ['agent-directory', 'configuration', 'mcp'].includes(asset.kind))) continue;
+    if (!list.some((asset) => !isBackgroundAsset(asset) && ['agent-directory', 'configuration', 'mcp', 'hook'].includes(asset.kind))) continue;
     const first = list[0]!;
     const relativeToRoot = path.relative(first.instanceRoot!, first.path);
     const suffix = relativeToRoot.replaceAll('\\', '/');
@@ -68,7 +68,7 @@ export function summarizeAgentInstances(assets: IdentifiedAsset[]): AgentInstanc
       summary.kindCounts[asset.kind] = (summary.kindCounts[asset.kind] ?? 0) + 1;
       const usage = assetUsage(asset);
       summary.usageCounts[usage] = (summary.usageCounts[usage] ?? 0) + 1;
-      if (!isBackgroundAsset(asset) && ['agent-directory', 'configuration', 'mcp', 'application-entry'].includes(asset.kind)) summary.candidateAssetCount++;
+      if (!isBackgroundAsset(asset) && ['agent-directory', 'configuration', 'mcp', 'hook', 'application-entry'].includes(asset.kind)) summary.candidateAssetCount++;
     }
     instances.push(summary);
   }
@@ -77,7 +77,7 @@ export function summarizeAgentInstances(assets: IdentifiedAsset[]): AgentInstanc
 export function assetDisplayPriority(asset: IdentifiedAsset): number {
   const usage = assetUsage(asset);
   if (usage === 'primary' && asset.kind === 'configuration') return 0;
-  if (usage === 'primary' && asset.kind === 'mcp') return 1;
+  if (usage === 'primary' && (asset.kind === 'mcp' || asset.kind === 'hook')) return 1;
   if (usage === 'primary') return 2;
   if (usage === 'user-assets') return 3;
   if (usage === 'other') return 4;

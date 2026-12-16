@@ -10,6 +10,7 @@ import type { TraversalResult } from './traversal';
 import { traversalStatusLabel } from './traversal-summary';
 import { formatIdentificationSummary } from './identification-summary';
 import { summarizeAgentInstances } from './instance-summary';
+import { buildAssetPostureProfile, formatAssetPostureTerminal } from './asset-profile';
 
 const labels: Record<string, string> = {
   'program-output': '程序输出排除', excluded: '用户排除', link: '目录或文件链接', unreadable: '无法读取', 'outside-root': '超出范围',
@@ -139,11 +140,14 @@ async function main(): Promise<void> {
       },
     });
     const result = discovered.traversal;
+    const posture = buildAssetPostureProfile(discovered);
     for (const instance of summarizeAgentInstances(discovered.identification.assets)) await write({ recordType: 'agent-instance', ...instance });
+    await write({ recordType: 'asset-posture', ...posture });
     await write({ recordType: 'identification-summary', ...discovered.identification, assets: undefined });
     await write({ recordType: 'summary', ...result });
     printSummary(result);
     printIdentification(discovered.identification);
+    for (const line of formatAssetPostureTerminal(posture)) console.log(line);
     if (exportPath) console.log('完整明细已保存：' + exportPath);
   } finally {
     await sink?.close();

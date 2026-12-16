@@ -1,0 +1,8 @@
+# Keep SHA-256 verified ONNX model assets and binaries exact across Windows/macOS/Linux
+models/** -text
+*.onnx binary
+*.wasm binary
+*.png binary
+*.ico binary
+*.icns binary
+*.woff2 binary
