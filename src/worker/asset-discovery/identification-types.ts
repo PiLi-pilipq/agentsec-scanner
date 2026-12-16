@@ -1,7 +1,38 @@
 import type { TraversalOptions, TraversalResult } from './traversal';
 
-export type SupportedAgentId = 'openclaw' | 'claude-code' | 'claude-desktop' | 'cursor' | 'codex' | 'gemini-cli';
-export type AssetKind = 'agent-directory' | 'configuration' | 'instruction' | 'skill' | 'mcp' | 'memory' | 'dependency-manifest' | 'application-entry' | 'archive';
+export type SupportedAgentId =
+  | 'openclaw'
+  | 'claude-code'
+  | 'claude-desktop'
+  | 'cursor'
+  | 'codex'
+  | 'gemini-cli'
+  | 'antigravity'
+  | 'windsurf'
+  | 'trae'
+  | 'qoder'
+  | 'github-copilot'
+  | 'kiro'
+  | 'cline'
+  | 'roo-code'
+  | 'continue'
+  | 'opencode'
+  | 'agent-skills-hub';
+
+export type AssetKind =
+  | 'agent-directory'
+  | 'configuration'
+  | 'instruction'
+  | 'hook'
+  | 'skill'
+  | 'mcp'
+  | 'subagent'
+  | 'plugin'
+  | 'memory'
+  | 'dependency-manifest'
+  | 'application-entry'
+  | 'archive';
+
 export interface IdentifiedAsset {
   id: string;
   agentId: SupportedAgentId | null;
