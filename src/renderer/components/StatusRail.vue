@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { Check, Clock3, ScanSearch, ShieldAlert } from '@lucide/vue';
+import { Check, Clock3, LayoutGrid, Settings, ShieldAlert, ShieldCheck, SlidersHorizontal } from '@lucide/vue';
 import { computed, ref } from 'vue';
-import type { ScanResult, TargetSummary } from '../../shared/contracts';
+import { QUICK_RULE_PACK_VERSION, type ScanResult, type TargetSummary } from '../../shared/contracts';
 import { hasSubstantiveCoverageGap, summarizeEffectiveRisks } from '../utils/score';
 import AgentAvatar from './AgentAvatar.vue';
 
@@ -12,6 +12,9 @@ const props = defineProps<{
   selectedTargetId: string;
   activeView: string;
   quarantineCount?: number;
+  busy?: boolean;
+  scannedCount?: number;
+  enabledOptionCount?: number;
 }>();
 
 const emit = defineEmits<{
@@ -19,6 +22,8 @@ const emit = defineEmits<{
   discover: [];
   security: [];
   history: [];
+  settings: [];
+  'open-config': [];
 }>();
 
 const KIND_LABELS: Record<string, string> = {
@@ -77,6 +82,8 @@ const totalHighRisks = computed(() => {
   return sum;
 });
 
+const rulePackShort = computed(() => QUICK_RULE_PACK_VERSION.replace('agentsec.quick.', 'v'));
+
 const badgeForTarget = (targetId: string): { text: string; tone: 'high' | 'medium' | 'clean' | 'empty' } | undefined => {
   const res = props.resultsByTarget[targetId];
   if (!res) return undefined;
@@ -91,61 +98,114 @@ const badgeForTarget = (targetId: string): { text: string; tone: 'high' | 'mediu
 
 <template>
   <aside class="status-rail">
-    <nav class="primary-nav" aria-label="主要导航">
-      <button class="nav-row" :class="{ active: ['discovery', 'scanning'].includes(activeView) }" type="button" @click="emit('discover')">
-        <ScanSearch :size="16" /><span>总览与扫描</span>
+    <div class="rail-brand-bar">
+      <button class="rail-brand-btn" type="button" aria-label="AgentSec Scanner 首页" @click="emit('discover')">
+        <span class="top-brand-mark"><ShieldCheck :size="17" stroke-width="2.3" /></span>
+        <span class="rail-brand-copy">
+          <b>AgentSec</b>
+          <small>本地安全工作台</small>
+        </span>
       </button>
-      <button class="nav-row" :class="{ active: activeView === 'results' }" type="button" @click="emit('security')">
-        <ShieldAlert :size="16" />
-        <span>风险与修复</span>
-        <small v-if="totalPendingRisks > 0" class="nav-count-badge" :class="{ muted: totalHighRisks === 0 }">
-          {{ totalHighRisks > 0 ? `${totalHighRisks} 高` : totalPendingRisks }}
-        </small>
-      </button>
-      <button class="nav-row" :class="{ active: activeView === 'history' }" type="button" @click="emit('history')">
-        <Clock3 :size="16" />
-        <span>隔离与恢复</span>
-        <small v-if="(quarantineCount ?? 0) > 0" class="nav-count-badge warn">{{ quarantineCount }}</small>
-      </button>
-    </nav>
+    </div>
 
-    <template v-if="scannedTargets.length > 0">
-      <div class="rail-divider" />
-      <div class="rail-section-head">
-        <p class="rail-label">已扫描应用 <span class="rail-label-num">{{ displayedScannedTargets.length }}</span></p>
-        <button
-          v-if="riskyScannedCount > 0 && riskyScannedCount < scannedTargets.length"
-          type="button"
-          class="rail-filter-toggle"
-          :class="{ active: onlyRisky }"
-          @click="onlyRisky = !onlyRisky"
-        >
-          {{ onlyRisky ? '显示全部' : '仅看风险' }}
+    <div class="rail-body">
+      <nav class="primary-nav" aria-label="主要导航">
+        <button class="nav-row" :class="{ active: ['discovery', 'scanning'].includes(activeView) }" type="button" @click="emit('discover')">
+          <LayoutGrid :size="16" /><span>总览与扫描</span>
         </button>
-      </div>
-
-      <nav class="target-nav" aria-label="已扫描应用列表">
-        <button
-          v-for="target in displayedScannedTargets"
-          :key="target.id"
-          class="target-row"
-          :class="{ active: target.id === selectedTargetId && activeView === 'results' }"
-          type="button"
-          @click="emit('select', target.id)"
-        >
-          <AgentAvatar :name="target.name" :adapter-id="target.adapterId" size="xs" />
-          <span class="target-row-text">
-            <b>{{ target.name }}</b>
-            <small>{{ targetKindLabel(target.kind) }}</small>
-          </span>
-          <span v-if="badgeForTarget(target.id)?.tone === 'clean'" class="rail-clean-dot" title="未见安全风险">
-            <Check :size="12" />
-          </span>
-          <span v-else-if="badgeForTarget(target.id)" class="rail-risk-pill" :class="badgeForTarget(target.id)!.tone">
-            {{ badgeForTarget(target.id)!.text }}
-          </span>
+        <button class="nav-row" :class="{ active: activeView === 'results' }" type="button" @click="emit('security')">
+          <ShieldAlert :size="16" />
+          <span>风险与修复</span>
+          <small v-if="totalPendingRisks > 0" class="nav-count-badge" :class="{ muted: totalHighRisks === 0 }">
+            {{ totalHighRisks > 0 ? `${totalHighRisks} 高` : totalPendingRisks }}
+          </small>
+        </button>
+        <button class="nav-row" :class="{ active: activeView === 'history' }" type="button" @click="emit('history')">
+          <Clock3 :size="16" />
+          <span>隔离与恢复</span>
+          <small v-if="(quarantineCount ?? 0) > 0" class="nav-count-badge warn">{{ quarantineCount }}</small>
         </button>
       </nav>
-    </template>
+
+      <!-- On Results View: Focused App Switcher for rapid risk triage -->
+      <template v-if="activeView === 'results' && scannedTargets.length > 0">
+        <div class="rail-divider" />
+        <div class="rail-section-head">
+          <p class="rail-label">风险应用切换 <span class="rail-label-num">{{ displayedScannedTargets.length }}</span></p>
+          <button
+            v-if="riskyScannedCount > 0 && riskyScannedCount < scannedTargets.length"
+            type="button"
+            class="rail-filter-toggle"
+            :class="{ active: onlyRisky }"
+            @click="onlyRisky = !onlyRisky"
+          >
+            {{ onlyRisky ? '全部' : '仅风险' }}
+          </button>
+        </div>
+
+        <nav class="target-nav" aria-label="已扫描应用切换器">
+          <button
+            v-for="target in displayedScannedTargets"
+            :key="target.id"
+            class="target-row"
+            :class="{ active: target.id === selectedTargetId && activeView === 'results' }"
+            type="button"
+            @click="emit('select', target.id)"
+          >
+            <AgentAvatar :name="target.name" :adapter-id="target.adapterId" size="xs" />
+            <span class="target-row-text">
+              <b>{{ target.name }}</b>
+              <small>{{ targetKindLabel(target.kind) }}</small>
+            </span>
+            <span v-if="badgeForTarget(target.id)?.tone === 'clean'" class="rail-clean-dot" title="未见安全风险">
+              <Check :size="12" />
+            </span>
+            <span v-else-if="badgeForTarget(target.id)" class="rail-risk-pill" :class="badgeForTarget(target.id)!.tone">
+              {{ badgeForTarget(target.id)!.text }}
+            </span>
+          </button>
+        </nav>
+      </template>
+
+      <!-- On Overview / Scanning / History: Clean Protection Status Panel (No duplicate 21-app list!) -->
+      <template v-else>
+        <div class="rail-divider" />
+        <div class="rail-status-section">
+          <p class="rail-label">防护状态</p>
+          <div class="rail-guard-card">
+            <div class="rail-guard-head">
+              <span class="status-dot" :class="{ busy }" />
+              <b>{{ busy ? '正在执行安全检查…' : '本地安全引擎就绪' }}</b>
+            </div>
+            <p class="rail-guard-desc">
+              纯离线本地检测，仅检查配置与扩展文件，不上传任何隐私数据。
+            </p>
+            <div v-if="targets.length > 0" class="rail-guard-metric">
+              <span>已覆盖应用</span>
+              <b>{{ scannedCount ?? 0 }} / {{ targets.length }}</b>
+            </div>
+            <div class="rail-guard-foot">
+              <span>规则库 {{ rulePackShort }}</span>
+              <button type="button" class="rail-config-link" @click="emit('open-config')">
+                <SlidersHorizontal :size="11" />
+                {{ (enabledOptionCount ?? 0) > 0 ? `高级检测 (${enabledOptionCount})` : '扫描设置' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+
+    <div class="rail-settings-area">
+      <button
+        class="nav-row rail-settings-btn"
+        :class="{ active: activeView === 'settings' }"
+        type="button"
+        @click="emit('settings')"
+      >
+        <Settings :size="16" />
+        <span>设置</span>
+      </button>
+    </div>
   </aside>
 </template>

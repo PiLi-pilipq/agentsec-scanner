@@ -25,7 +25,7 @@ import {
   X,
 } from '@lucide/vue';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import type { AnalyzerStatus, Finding, FindingPreview, LlmSemanticReview, ScanCategory, ScanResult, TrustScope } from '../../shared/contracts';
+import type { AnalyzerStatus, Finding, FindingPreview, LlmSemanticReview, ReportExportFormat, ScanCategory, ScanResult, TrustScope } from '../../shared/contracts';
 import type { FixClosureFeedback, HistoryTab } from '../composables/use-scanner';
 import {
   computeSecurityScore,
@@ -42,11 +42,19 @@ const props = defineProps<{
   result: ScanResult;
   suppressedIds: readonly string[];
   isHistoricalSnapshot?: boolean;
+  autoExpandPreview?: boolean;
+  hideLowByDefault?: boolean;
+  reportFormat?: ReportExportFormat;
   busy: boolean;
   query: string;
   lastFixFeedback: FixClosureFeedback | null;
   loadPreview: (findingId: string) => Promise<FindingPreview | null>;
 }>();
+
+const exportFormatLabel = computed(() => {
+  const fmt = props.reportFormat ?? 'html';
+  return fmt === 'markdown' ? 'MD' : fmt.toUpperCase();
+});
 
 const emit = defineEmits<{
   fix: [];
@@ -78,11 +86,11 @@ const recipeActionLabels: Record<string, string> = {
 };
 const recipeButtonLabel = (recipeId: string | undefined): string =>
   (recipeId ? recipeActionLabels[recipeId] : undefined) ?? '预览修复';
-const analyzerStatusLabel: Record<AnalyzerStatus, string> = { completed: '已完成', degraded: '已降级', skipped: '未启用' };
+const analyzerStatusLabel: Record<AnalyzerStatus, string> = { completed: '已完成', degraded: '部分检查', skipped: '未启用' };
 const verdictLabel: Record<LlmSemanticReview['verdict'], string> = {
-  confirmed: '本地模型判定：高置信真实风险',
-  benign: '本地模型判定：疑似良性/防御性描述',
-  uncertain: '本地模型判定：需人工复核',
+  confirmed: '本地模型复核：高置信真实风险',
+  benign: '本地模型复核：可能是正常安全说明（疑似误报）',
+  uncertain: '本地模型复核：建议人工核实',
 };
 
 const activeTab = ref<'findings' | 'diff' | 'inventory' | 'owasp' | 'engines'>('findings');
@@ -109,12 +117,12 @@ const hasDiffChanges = computed(() =>
   ),
 );
 const mcpReconcileLabel: Record<'matched' | 'declared-only' | 'undeclared-observed' | 'disabled-but-observed' | 'disabled' | 'approval-only', string> = {
-  matched: '声明与运行态一致',
-  'declared-only': '仅静态声明',
-  'undeclared-observed': '未声明却加载',
-  'disabled-but-observed': '停用但仍生效',
+  matched: '正常运行',
+  'declared-only': '仅写入配置',
+  'undeclared-observed': '未配置却在运行',
+  'disabled-but-observed': '已停用但仍在运行',
   disabled: '已停用',
-  'approval-only': '仅审批残留',
+  'approval-only': '历史授权残留',
 };
 const mcpReconcileTone: Record<'matched' | 'declared-only' | 'undeclared-observed' | 'disabled-but-observed' | 'disabled' | 'approval-only', string> = {
   matched: 'clean',
@@ -125,14 +133,14 @@ const mcpReconcileTone: Record<'matched' | 'declared-only' | 'undeclared-observe
   'approval-only': 'neutral',
 };
 const mcpSourceLabel: Record<'host-snapshot' | 'host-cli' | 'approval-record', string> = {
-  'host-snapshot': '运行态快照',
-  'host-cli': '宿主只读 CLI',
-  'approval-record': '历史审批记录',
+  'host-snapshot': '运行记录',
+  'host-cli': '命令行核验',
+  'approval-record': '历史授权记录',
 };
 const mcpScopeLabel: Record<'project-workspace' | 'user-host' | 'host-global', string> = {
-  'project-workspace': '项目工作区视角',
-  'user-host': '用户级宿主视角',
-  'host-global': '宿主全局视角',
+  'project-workspace': '项目目录',
+  'user-host': '当前用户',
+  'host-global': '全局环境',
 };
 const extensionKindLabel: Record<'mcp' | 'skill' | 'plugin', string> = {
   mcp: 'MCP 服务',
@@ -140,10 +148,10 @@ const extensionKindLabel: Record<'mcp' | 'skill' | 'plugin', string> = {
   plugin: '插件',
 };
 const auditStatusLabel: Record<'scanned' | 'partial' | 'metadata-only' | 'not-scanned', string> = {
-  scanned: '已扫描包体',
-  partial: '部分已扫描',
-  'metadata-only': '仅配置声明',
-  'not-scanned': '未扫描包体',
+  scanned: '已全面检查',
+  partial: '部分已检查',
+  'metadata-only': '仅核查配置',
+  'not-scanned': '未检查源码',
 };
 const newFingerprintSet = computed(() => new Set(props.result.diff?.newFingerprints ?? []));
 const isNewFinding = (finding: Finding): boolean =>
@@ -156,8 +164,22 @@ const engineFilter = ref<'all' | 'findings' | 'incomplete'>('all');
 const selectedFindingId = ref<string>('');
 const expandedGroups = ref<Record<string, boolean>>({});
 const activePreview = ref<FindingPreview | null>(null);
-const previewCollapsed = ref(false);
+const previewCollapsed = ref(props.autoExpandPreview === false);
 const previewLoading = ref(false);
+
+watch(
+  () => props.autoExpandPreview,
+  (next) => {
+    if (next === false) {
+      previewCollapsed.value = true;
+    } else if (next === true) {
+      previewCollapsed.value = false;
+      if (selectedFindingId.value && activePreview.value?.findingId !== selectedFindingId.value) {
+        void loadFindingPreview(selectedFindingId.value);
+      }
+    }
+  },
+);
 const copiedField = ref<string>('');
 const trustMenuOpen = ref(false);
 const trustMenuWrap = ref<HTMLElement | null>(null);
@@ -337,12 +359,6 @@ const scoreDashOffset = computed(() => {
   return circumference * (1 - securityScore.value / 100);
 });
 
-const durationLabel = computed(() =>
-  props.result.durationMs < 1000
-    ? `${props.result.durationMs} ms`
-    : `${(props.result.durationMs / 1000).toFixed(2)} 秒`,
-);
-
 const headerTitle = computed(() => {
   if (isEmptyScan.value) return '未检测到可扫描的配置文件';
   if (activeCounts.value.total > 0) return `发现 ${activeCounts.value.total} 项安全风险`;
@@ -373,6 +389,7 @@ const filteredFindings = computed(() => {
 
   return pool.filter((finding) => {
     if (severityFilter.value === 'fixable' && !finding.recipeId) return false;
+    if (props.hideLowByDefault && severityFilter.value === 'all' && finding.severity === 'low') return false;
     if (['high', 'medium', 'low'].includes(severityFilter.value) && finding.severity !== severityFilter.value) return false;
     if (categoryFilter.value !== 'all' && finding.category !== categoryFilter.value) return false;
     if (owaspFilter.value && !(finding.standards ?? ['未映射标准']).includes(owaspFilter.value)) return false;
@@ -581,7 +598,16 @@ watch(
             <h1>{{ headerTitle }}</h1>
           </div>
           <p class="hero-subtitle">
-            已检查 {{ result.filesScanned }} 文件 · {{ durationLabel }}<template v-if="isPartialCoverage && !isEmptyScan"> · <button type="button" class="inline-coverage-chip" @click="activeTab = activeTab === 'engines' ? 'findings' : 'engines'"><CircleAlert :size="12" />部分扫描（跳过 {{ result.coverage.filesSkipped }} 文件）</button></template><template v-if="activeCounts.notices > 0"> · <button type="button" class="inline-link-btn" @click="activeTab = 'findings'; severityFilter = 'notices'">{{ activeCounts.notices }} 项联网提示</button></template><template v-if="(result.trustedSuppressedCount ?? 0) > 0"> · <button type="button" class="inline-link-btn" @click="emit('open-security-center', 'trust')">已信任 {{ result.trustedSuppressedCount }} 项</button></template>
+            <span>已检查 {{ result.filesScanned.toLocaleString() }} 文件</span>
+            <template v-if="activeCounts.total > 0">
+              <span class="sub-dot">·</span>
+              <span v-if="activeCounts.high > 0" class="hero-sev-inline high">{{ activeCounts.high }} 高</span>
+              <span v-if="activeCounts.medium > 0" class="hero-sev-inline medium">{{ activeCounts.medium }} 中</span>
+              <span v-if="activeCounts.low > 0" class="hero-sev-inline low">{{ activeCounts.low }} 低</span>
+            </template>
+            <template v-if="isPartialCoverage && !isEmptyScan"><span class="sub-dot">·</span><button type="button" class="inline-coverage-chip" @click="activeTab = activeTab === 'engines' ? 'findings' : 'engines'"><CircleAlert :size="12" />部分扫描（跳过 {{ result.coverage.filesSkipped }} 文件）</button></template>
+            <template v-if="activeCounts.notices > 0"><span class="sub-dot">·</span><button type="button" class="inline-link-btn" @click="activeTab = 'findings'; severityFilter = 'notices'">{{ activeCounts.notices }} 项联网提示</button></template>
+            <template v-if="(result.trustedSuppressedCount ?? 0) > 0"><span class="sub-dot">·</span><button type="button" class="inline-link-btn" @click="emit('open-security-center', 'trust')">已信任 {{ result.trustedSuppressedCount }} 项</button></template>
           </p>
         </div>
       </div>
@@ -606,7 +632,7 @@ watch(
           <Wrench :size="14" />一键修复向导 ({{ activeCounts.actionable }})
         </button>
         <button class="secondary-action" type="button" :disabled="busy" @click="emit('export-sarif')">
-          <Download :size="14" />导出报告
+          <Download :size="14" />导出报告 ({{ exportFormatLabel }})
         </button>
       </div>
     </header>
@@ -669,7 +695,7 @@ watch(
           <Layers :size="14" />资产与权限 <span>{{ inventoryTotal }}</span>
         </button>
         <button v-if="owaspBreakdown.length > 0" type="button" class="result-tab" :class="{ active: activeTab === 'owasp' }" @click="activeTab = 'owasp'">
-          <BarChart3 :size="14" />OWASP <span>{{ owaspBreakdown.length }}</span>
+          <BarChart3 :size="14" />风险分类 <span>{{ owaspBreakdown.length }}</span>
         </button>
         <button type="button" class="result-tab" :class="{ active: activeTab === 'engines' }" @click="activeTab = 'engines'">
           <Cpu :size="14" />检测引擎 <span>{{ result.coverage.analyzers.length }}</span>
@@ -772,9 +798,6 @@ watch(
             }}（{{ filteredFindings.length }}）
           </span>
           <div class="triage-pane-actions">
-            <span v-if="filteredFindings.length > 1" class="kbd-hint" title="使用上下方向键或 J/K 快速切换风险项">
-              <kbd>↑</kbd><kbd>↓</kbd>
-            </span>
             <button
               v-if="collapsibleGroups.length > 0"
               type="button"
@@ -823,7 +846,7 @@ watch(
                   </span>
                   <span class="triage-item-badges">
                     <span v-if="isNewFinding(group.items[0])" class="triage-new-dot">新</span>
-                    <span v-if="group.items[0].recipeId" class="triage-fix-pill" title="支持可逆一键修复"><Wrench :size="11" />可修复</span>
+                    <span v-if="group.items[0].recipeId" class="triage-fix-pill" title="支持一键修复（可撤回）"><Wrench :size="11" />可修复</span>
                   </span>
                 </button>
               </template>
@@ -867,7 +890,7 @@ watch(
                     </span>
                     <span class="triage-item-badges">
                       <span v-if="isNewFinding(finding)" class="triage-new-dot">新</span>
-                      <span v-if="finding.recipeId" class="triage-fix-badge" title="支持可逆一键修复"><Wrench :size="11" /></span>
+                      <span v-if="finding.recipeId" class="triage-fix-badge" title="支持一键修复（可撤回）"><Wrench :size="11" /></span>
                     </span>
                   </button>
                 </div>
@@ -938,8 +961,8 @@ watch(
                     >
                       <Fingerprint :size="15" />
                       <span>
-                        <b>按指纹信任此项</b>
-                        <small>文件未变更前不再提醒，被篡改自动恢复检查</small>
+                        <b>信任此风险项</b>
+                        <small>文件内容未改动前不再提醒，变化后自动重新检查</small>
                       </span>
                     </button>
                     <button
@@ -951,8 +974,8 @@ watch(
                     >
                       <ShieldCheck :size="15" />
                       <span>
-                        <b>信任整个技能目录</b>
-                        <small>整包指纹放行，上游更新或改动后自动重检</small>
+                        <b>信任整个技能</b>
+                        <small>该技能未改动前不再提醒，更新或变动后自动重检</small>
                       </span>
                     </button>
                     <button
@@ -1008,7 +1031,7 @@ watch(
                     :disabled="previewLoading"
                     @click="toggleCodePreview(selectedFinding.id)"
                   >
-                    {{ previewLoading ? '读取中…' : (!previewCollapsed && activePreview?.findingId === selectedFinding.id) ? '收起源码' : '展开源码' }}
+                    {{ previewLoading ? '读取中…' : (!previewCollapsed && activePreview?.findingId === selectedFinding.id) ? '收起原文' : '查看原文' }}
                   </button>
                 </div>
               </div>
@@ -1033,15 +1056,16 @@ watch(
               </div>
             </div>
 
-            <div class="inspector-section">
-              <span class="inspector-label">修复建议</span>
-              <p class="inspector-rec">{{ selectedFinding.recommendation }}</p>
-            </div>
-
-            <div v-if="selectedFinding.standards?.length" class="inspector-section">
-              <span class="inspector-label">对应安全标准</span>
-              <div class="standard-tags">
-                <span v-for="tag in selectedFinding.standards" :key="tag" class="standard-pill">{{ tag }}</span>
+            <div class="inspector-advice-grid" :class="{ single: !selectedFinding.standards?.length }">
+              <div class="inspector-advice-card">
+                <span class="inspector-label">修复建议</span>
+                <p class="inspector-rec">{{ selectedFinding.recommendation }}</p>
+              </div>
+              <div v-if="selectedFinding.standards?.length" class="inspector-standards-card">
+                <span class="inspector-label">对应安全标准</span>
+                <div class="standard-tags">
+                  <span v-for="tag in selectedFinding.standards" :key="tag" class="standard-pill">{{ tag }}</span>
+                </div>
               </div>
             </div>
 
@@ -1120,7 +1144,7 @@ watch(
           子代理权限 ({{ inventoryAgents.length }})
         </button>
         <button v-if="mcpReconciliation.length > 0" type="button" class="filter-chip" :class="{ active: inventorySubTab === 'mcp' }" @click="inventorySubTab = 'mcp'">
-          MCP 对账 ({{ mcpReconciliation.length }})
+          MCP 服务核验 ({{ mcpReconciliation.length }})
         </button>
         <button v-if="inventoryExtensions.length > 0" type="button" class="filter-chip" :class="{ active: inventorySubTab === 'extensions' }" @click="inventorySubTab = 'extensions'">
           扩展与 Skill ({{ inventoryExtensions.length }})
@@ -1147,21 +1171,21 @@ watch(
             <div class="inventory-pill-row">
               <span v-if="agent.model" class="mono-pill">{{ agent.model }}</span>
               <span class="kind-tag">权限模式：{{ agent.effectivePermissionMode ?? agent.permissionMode ?? '默认' }}</span>
-              <span class="kind-tag">{{ (agent.effectiveTools?.length ?? agent.tools.length) }} 有效工具</span>
+              <span class="kind-tag">{{ (agent.effectiveTools?.length ?? agent.tools.length) }} 个可用工具</span>
               <span v-if="agent.delegatesTo.length > 0" class="kind-tag">委托 → {{ agent.delegatesTo.join(', ') }}</span>
             </div>
             <p v-if="(agent.effectiveTools?.length ? agent.effectiveTools : agent.tools).length > 0" class="inventory-note">
-              工具集：{{ (agent.effectiveTools?.length ? agent.effectiveTools : agent.tools).join(', ') }}
+              可用工具：{{ (agent.effectiveTools?.length ? agent.effectiveTools : agent.tools).join(', ') }}
             </p>
             <p v-if="agent.inheritanceChain && agent.inheritanceChain.length > 0" class="inventory-note">
-              权限组合链：{{ agent.inheritanceChain.join('；') }}
+              权限来源：{{ agent.inheritanceChain.join('；') }}
             </p>
           </article>
         </div>
       </div>
 
       <div v-if="(inventorySubTab === 'all' || inventorySubTab === 'mcp') && mcpReconciliation.length > 0" class="diff-section-block">
-        <h3 class="diff-section-title">MCP 静态声明 vs 实际加载核验（{{ mcpReconciliation.length }}）</h3>
+        <h3 class="diff-section-title">MCP 配置与实际运行对比（{{ mcpReconciliation.length }}）</h3>
         <div class="inventory-card-grid">
           <article v-for="item in mcpReconciliation" :key="`reconcile:${item.serverName}`" class="inventory-card">
             <div class="inventory-card-head">
@@ -1180,9 +1204,9 @@ watch(
             </span>
             <div class="inventory-pill-row">
               <span v-if="item.probeScope" class="kind-tag">{{ mcpScopeLabel[item.probeScope] }}</span>
-              <span v-if="item.observedTools.length > 0" class="mono-pill">{{ item.observedTools.length }} Tools</span>
-              <span v-if="item.observedResourcesCount" class="kind-tag">{{ item.observedResourcesCount }} Resources</span>
-              <span v-if="item.observedPromptsCount" class="kind-tag">{{ item.observedPromptsCount }} Prompts</span>
+              <span v-if="item.observedTools.length > 0" class="mono-pill">{{ item.observedTools.length }} 个工具</span>
+              <span v-if="item.observedResourcesCount" class="kind-tag">{{ item.observedResourcesCount }} 项资源</span>
+              <span v-if="item.observedPromptsCount" class="kind-tag">{{ item.observedPromptsCount }} 个提示词</span>
             </div>
             <p class="inventory-note">{{ item.note }}</p>
           </article>
@@ -1245,13 +1269,13 @@ watch(
         <h3 class="diff-section-title">未扫描的扩展与市场缓存目录（{{ excludedExtensionAreas.length }}）</h3>
         <div v-for="area in excludedExtensionAreas" :key="area.relativePath" class="diff-item-row">
           <span class="posture-badge" :class="area.category === 'extensions-dir' ? 'medium' : 'neutral'">
-            {{ area.category === 'extensions-dir' ? '仅盘点未扫源码' : '市场缓存已跳过' }}
+            {{ area.category === 'extensions-dir' ? '已识别（未检查源码）' : '市场缓存已跳过' }}
           </span>
           <span class="diff-item-main">
             <b>{{ area.relativePath }} <small>({{ area.itemCount }} 项)</small></b>
             <small>{{ area.reason }}</small>
           </span>
-          <span class="kind-tag">{{ area.category === 'extensions-dir' ? '宿主扩展目录' : '缓存目录' }}</span>
+          <span class="kind-tag">{{ area.category === 'extensions-dir' ? '插件目录' : '缓存目录' }}</span>
         </div>
       </div>
     </div>
@@ -1260,8 +1284,8 @@ watch(
     <div v-else-if="activeTab === 'owasp'" class="chart-card owasp-chart-panel">
       <div class="chart-card-head">
         <div>
-          <h2><BarChart3 :size="15" />OWASP 安全标准分布</h2>
-          <span>点击任意标准条目即可回到「风险清单」筛选对应告警</span>
+          <h2><BarChart3 :size="15" />安全风险分类（OWASP 标准）</h2>
+          <span>点击任意分类条目即可回到「风险清单」筛选对应风险</span>
         </div>
         <div class="chart-legend">
           <span><i class="legend-dot high" />高风险</span>
@@ -1299,8 +1323,8 @@ watch(
     <div v-else class="engine-matrix-panel">
       <div class="section-toolbar">
         <div>
-          <h2>检测引擎明细</h2>
-          <span>核心完成 {{ completedCoreAnalyzers.length }}/{{ coreAnalyzers.length }} 项 · 受限/跳过 {{ incompleteCoreAnalyzers.length }} 项 · 未启用高级项 {{ optionalSkippedAnalyzers.length }} 项</span>
+          <h2>检测项明细</h2>
+          <span>常规检测已完成 {{ completedCoreAnalyzers.length }}/{{ coreAnalyzers.length }} 项 · 未完整 {{ incompleteCoreAnalyzers.length }} 项 · 未启用高级项 {{ optionalSkippedAnalyzers.length }} 项</span>
         </div>
         <div class="engine-filter-bar">
           <div class="chip-bar compact">
@@ -1311,25 +1335,24 @@ watch(
               有检出 ({{ result.coverage.analyzers.filter((a) => a.findings > 0).length }})
             </button>
             <button type="button" class="filter-chip" :class="{ active: engineFilter === 'incomplete' }" @click="engineFilter = 'incomplete'">
-              降级/跳过 ({{ result.coverage.analyzers.filter((a) => a.status !== 'completed').length }})
+              未完整/未启用 ({{ result.coverage.analyzers.filter((a) => a.status !== 'completed').length }})
             </button>
           </div>
-          <span class="mono-cell">耗时 {{ durationLabel }}</span>
         </div>
       </div>
       <div class="engine-table-head">
-        <span>分析引擎</span>
+        <span>检测项目</span>
         <span>状态</span>
-        <span>已检 / 发现对象</span>
+        <span>已检查 / 总计</span>
         <span>检出风险</span>
         <span>执行说明</span>
       </div>
       <div v-if="filteredAnalyzers.length === 0" class="table-empty">
         <CheckCircle2 :size="20" />
-        <span><b>当前筛选下无匹配分析引擎</b><small>点击“全部”可查看完整 21 项分析流水线状态。</small></span>
+        <span><b>当前筛选下无匹配检测项</b><small>点击“全部”可查看全部检测项状态。</small></span>
       </div>
       <div v-for="analyzer in filteredAnalyzers" :key="analyzer.id" class="engine-table-row">
-        <span class="engine-name-cell"><b>{{ analyzer.label }}</b><small>{{ analyzer.id }}</small></span>
+        <span class="engine-name-cell"><b>{{ analyzer.label }}</b></span>
         <span><span class="analyzer-state-pill" :class="analyzer.status">{{ analyzerStatusLabel[analyzer.status] }}</span></span>
         <span class="mono-cell">{{ analyzer.objectsScanned }} / {{ analyzer.objectsDiscovered }}</span>
         <span class="mono-cell">{{ analyzer.findings }}</span>

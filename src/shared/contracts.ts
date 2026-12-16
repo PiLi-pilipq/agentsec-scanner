@@ -7,12 +7,41 @@ export type ScanCategory = 'configuration' | 'skill' | 'mcp' | 'memory' | 'secre
 
 export type Fixability = 'safe' | 'manual' | 'none';
 
+export type ScanProfileMode = 'quick' | 'standard' | 'deep';
+export type ReportExportFormat = 'html' | 'markdown' | 'sarif' | 'json';
+
 export interface ScanOptions {
+  scanProfile?: ScanProfileMode | undefined;
+  maxFileBytes?: number | undefined;
+  excludedPaths?: string[] | undefined;
+  disabledRuleIds?: string[] | undefined;
   enableOsvSupplyChain?: boolean | undefined;
   enableOllamaReview?: boolean | undefined;
+  ollamaBaseUrl?: string | undefined;
+  ollamaModel?: string | undefined;
   includeSessionContext?: boolean | undefined;
   probeLiveMcpState?: boolean | undefined;
   includeInstalledExtensions?: boolean | undefined;
+}
+
+export interface RuleCatalogItem {
+  id: string;
+  title: string;
+  category: ScanCategory;
+  severity: Severity;
+  explanation: string;
+  source: 'builtin' | 'structured' | 'deep';
+}
+
+export interface ReportExportOptions {
+  format: ReportExportFormat;
+  redactPaths: boolean;
+}
+
+export interface ReportExportPayload {
+  format: ReportExportFormat;
+  content: string;
+  suggestedFileName: string;
 }
 
 export interface LlmSemanticReview {
@@ -399,11 +428,47 @@ export interface ResolvedFindingPath {
   absolutePath: string;
 }
 
+export type WindowThemePreference = 'light' | 'dark' | 'system';
+
+export interface EngineDiagnostics {
+  rulePackVersion: string;
+  dataDirectory: string;
+  cacheFileCount: number;
+  cacheDeepCount: number;
+  cacheBytes: number;
+  deepPluginVerified: boolean;
+  deepPluginId?: string | undefined;
+  deepPluginVersion?: string | undefined;
+  deepPluginSha256?: string | undefined;
+  deepPluginError?: string | undefined;
+  onnxAvailable: boolean;
+  onnxModelName: string;
+  onnxModelBytes: number;
+  treeSitterLanguages: string[];
+}
+
+export interface OllamaProbeResult {
+  reachable: boolean;
+  baseUrl: string;
+  models: string[];
+  selectedModel?: string | undefined;
+  error?: string | undefined;
+}
+
+export interface ClearCacheOutcome {
+  clearedFiles: number;
+  clearedDeep: number;
+  freedBytes: number;
+}
+
 export interface DesktopBridge {
   discoverTargets: () => Promise<TargetSummary[]>;
   chooseTarget: () => Promise<TargetSummary | null>;
   startScan: (targetId: string, options?: ScanOptions) => Promise<ScanResult>;
   exportSarif: (scanId: string) => Promise<SarifExportOutcome>;
+  exportReport?: (scanId: string, options: ReportExportOptions) => Promise<SarifExportOutcome>;
+  listRules?: () => Promise<RuleCatalogItem[]>;
+  chooseExclusionDirectory?: () => Promise<string | null>;
   cancelActiveScan: () => Promise<void>;
   planSafeFixes: (scanId: string) => Promise<RemediationPlan>;
   planMcpDisable: (scanId: string, findingId: string) => Promise<McpDisablePreview>;
@@ -423,6 +488,11 @@ export interface DesktopBridge {
   listScans: (targetId?: string) => Promise<ScanResult[]>;
   previewFinding: (scanId: string, findingId: string) => Promise<FindingPreview>;
   revealFindingInFolder: (scanId: string, findingId: string) => Promise<void>;
+  setWindowTheme?: (theme: WindowThemePreference) => Promise<void>;
+  getDiagnostics?: () => Promise<EngineDiagnostics>;
+  clearScanCache?: () => Promise<ClearCacheOutcome>;
+  probeOllama?: (baseUrl?: string) => Promise<OllamaProbeResult>;
+  openDataDirectory?: () => Promise<void>;
   onEvent: (listener: (event: DesktopEvent) => void) => () => void;
 }
 
@@ -431,6 +501,8 @@ export type WorkerRequest =
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'register-target'; rootPath: string }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'scan'; targetId: string; options?: ScanOptions }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'export-sarif'; scanId: string }
+  | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'export-report'; scanId: string; format: ReportExportFormat; redactPaths: boolean }
+  | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'list-rules' }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'plan-fixes'; scanId: string }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'plan-mcp-disable'; scanId: string; findingId: string }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'preview-remediation'; scanId: string; findingId: string }
@@ -448,7 +520,10 @@ export type WorkerRequest =
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'remove-trust'; entryId: string }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'prune-trust' }
   | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'history' }
-  | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'scan-history'; targetId?: string };
+  | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'scan-history'; targetId?: string }
+  | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'get-diagnostics' }
+  | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'clear-scan-cache' }
+  | { schemaVersion: typeof WORKER_SCHEMA_VERSION; requestId: string; operation: 'probe-ollama'; baseUrl?: string };
 
 export type WorkerRequestInput = WorkerRequest extends infer Request
   ? Request extends WorkerRequest
@@ -462,6 +537,8 @@ export type WorkerPayload =
   | ScanResult
   | ScanResult[]
   | SarifExportPayload
+  | ReportExportPayload
+  | RuleCatalogItem[]
   | RemediationPreview
   | BatchRemediationPreview
   | McpDisablePreview
@@ -475,6 +552,9 @@ export type WorkerPayload =
   | TrustFindingOutcome
   | RemoveTrustOutcome
   | PruneTrustOutcome
+  | EngineDiagnostics
+  | ClearCacheOutcome
+  | OllamaProbeResult
   | { ok: true };
 
 export type WorkerMessage =

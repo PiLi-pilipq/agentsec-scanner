@@ -1543,6 +1543,72 @@ const addDrafts = (
   }
 };
 
+const normalizeMatchPath = (value: string): string => {
+  const slashes = value.trim().replaceAll('\\', '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? slashes.toLowerCase() : slashes;
+};
+
+const globToSafeRegex = (pattern: string): RegExp => {
+  let out = '^';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          out += '(?:.*/)?';
+          i += 2;
+        } else {
+          out += '.*';
+          i += 1;
+        }
+      } else {
+        out += '[^/]*';
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  out += '$';
+  return new RegExp(out, process.platform === 'win32' ? 'i' : '');
+};
+
+const buildUserExclusionMatcher = (
+  patterns: readonly string[] | undefined,
+): ((filePath: string, relativePath: string) => boolean) | null => {
+  const cleaned = (patterns ?? [])
+    .map((item) => normalizeMatchPath(item))
+    .filter(Boolean);
+  if (cleaned.length === 0) return null;
+
+  const matchers = cleaned.map((pattern) => {
+    const isGlob = pattern.includes('*') || pattern.includes('?');
+    if (isGlob) {
+      const re = globToSafeRegex(pattern);
+      return (absPath: string, relPath: string): boolean => re.test(relPath) || re.test(absPath);
+    }
+    const isAbsolute = /^[a-z]:\//i.test(pattern) || pattern.startsWith('/');
+    if (isAbsolute) {
+      return (absPath: string): boolean => absPath === pattern || absPath.startsWith(`${pattern}/`);
+    }
+    const trimmed = pattern.replace(/^\/+/, '');
+    return (_absPath: string, relPath: string): boolean =>
+      relPath === trimmed
+      || relPath.startsWith(`${trimmed}/`)
+      || relPath.includes(`/${trimmed}/`)
+      || relPath.endsWith(`/${trimmed}`);
+  });
+
+  return (filePath: string, relativePath: string): boolean => {
+    const absNorm = normalizeMatchPath(filePath);
+    const relNorm = normalizeMatchPath(relativePath).replace(/^\[[^\]]+\]\//, '');
+    return matchers.some((fn) => fn(absNorm, relNorm));
+  };
+};
+
 export async function scanTarget(
   target: InternalTarget,
   emit: (event: ScanProgressEvent) => void,
@@ -1561,9 +1627,27 @@ export async function scanTarget(
   const sessionRules = activeRulePack.rules.filter(
     (rule) => rule.scope === 'memory' || rule.scope === 'any' || rule.id.startsWith(SESSION_PROMPT_INJECTION_RULE_PREFIX),
   );
+  const scanProfile = options.scanProfile ?? 'standard';
+  const effectiveMaxFileBytes = options.maxFileBytes ?? MAX_FILE_BYTES;
   const includeSessionContext = Boolean(options.includeSessionContext);
-  const includeInstalledExtensions = Boolean(options.includeInstalledExtensions);
+  const includeInstalledExtensions = Boolean(options.includeInstalledExtensions || scanProfile === 'deep');
+  const probeLiveMcpState = Boolean(options.probeLiveMcpState || scanProfile === 'deep');
+  const userExclusionMatcher = buildUserExclusionMatcher(options.excludedPaths);
+  const disabledRuleSet = new Set((options.disabledRuleIds ?? []).map((id) => id.trim()).filter(Boolean));
   const inventory = await collectTargetFiles(target, includeSessionContext, includeInstalledExtensions);
+  if (userExclusionMatcher) {
+    inventory.items = inventory.items.filter((item) => !userExclusionMatcher(item.filePath, item.relativePath));
+    inventory.discovered = inventory.items.length;
+  }
+  if (scanProfile === 'quick') {
+    inventory.items = inventory.items.filter((item) => {
+      const rel = item.relativePath;
+      return isConfigPath(rel)
+        || isMcpPath(rel)
+        || /(?:^|\/)(?:skill\.md|manifest\.json|package\.json|pyproject\.toml|\.env(?:\.[^/]+)?)$/i.test(rel);
+    });
+    inventory.discovered = inventory.items.length;
+  }
   const skillRoots = findSkillRoots(inventory.items);
   const findings: Finding[] = [];
   const seen = new Set<string>();
@@ -1660,7 +1744,7 @@ export async function scanTarget(
 
   // Overlap signed deep-analyzer subprocess with the main file loop whenever we know
   // this target does not have a cached deep result (or as soon as a regular file misses cache).
-  const canCacheDeep = Boolean(scanCache && !inventory.skipped.has('file-limit'));
+  const canCacheDeep = Boolean(scanProfile !== 'quick' && scanCache && !inventory.skipped.has('file-limit'));
   const verifiedDeepPlugin = canCacheDeep ? await getVerifiedDeepPluginIdentity() : null;
   const deepCacheKey = verifiedDeepPlugin
     ? `${target.rootPath}\0${SCAN_CACHE_ENGINE_VERSION}\0${verifiedDeepPlugin.entrypointSha256}\0${JSON.stringify({
@@ -1671,13 +1755,13 @@ export async function scanTarget(
   const hasCachedDeep = Boolean(deepCacheKey && scanCache?.hasDeepEntry(deepCacheKey));
   let earlyDeepPromise: Promise<DeepPluginResult> | null = null;
   const launchEarlyDeepIfNeeded = (): void => {
-    if (earlyDeepPromise !== null) return;
+    if (scanProfile === 'quick' || earlyDeepPromise !== null) return;
     earlyDeepPromise = runOptionalDeepPlugin(target.rootPath, {
       excludedSubpaths: target.excludedSubpaths,
       additionalRoots: target.additionalRoots,
     });
   };
-  if (!hasCachedDeep) {
+  if (scanProfile !== 'quick' && !hasCachedDeep) {
     launchEarlyDeepIfNeeded();
   }
 
@@ -1788,8 +1872,9 @@ export async function scanTarget(
           if (textPath && stats.size <= MAX_EXTENSION_FILE_BYTES) {
             cacheKey = `${item.filePath}\0${SCAN_CACHE_ENGINE_VERSION}\0${activeRulePack.version}\0ext|${item.relativePath}`;
           }
-        } else if (stats.size <= MAX_FILE_BYTES || (hashCandidate && stats.size <= MAX_HASH_BYTES)) {
-          cacheKey = `${item.filePath}\0${SCAN_CACHE_ENGINE_VERSION}\0${activeRulePack.version}\0reg|${item.withinPrimaryRoot ? 1 : 0}|${configPath ? 1 : 0}|${mcpPath ? 1 : 0}|${skillPath ? 1 : 0}|${memoryPath ? 1 : 0}|${item.relativePath}`;
+        } else if (stats.size <= effectiveMaxFileBytes || (hashCandidate && stats.size <= MAX_HASH_BYTES)) {
+          const budgetTag = effectiveMaxFileBytes === MAX_FILE_BYTES ? '' : `|max:${effectiveMaxFileBytes}`;
+          cacheKey = `${item.filePath}\0${SCAN_CACHE_ENGINE_VERSION}\0${activeRulePack.version}\0reg|${item.withinPrimaryRoot ? 1 : 0}|${configPath ? 1 : 0}|${mcpPath ? 1 : 0}|${skillPath ? 1 : 0}|${memoryPath ? 1 : 0}|${item.relativePath}${budgetTag}`;
         }
         if (cacheKey) {
           cachedEntry = scanCache.getFile(cacheKey, stats.mtimeMs, stats.size);
@@ -1805,7 +1890,7 @@ export async function scanTarget(
           || (item.isExtensionPackage && textPath && stats.size <= MAX_EXTENSION_FILE_BYTES)
           || (!item.isSessionContext && !item.isExtensionPackage && (
             (hashCandidate && stats.size <= MAX_HASH_BYTES)
-            || (textPath && stats.size <= MAX_FILE_BYTES)
+            || (textPath && stats.size <= effectiveMaxFileBytes)
           ))
         ),
       );
@@ -2077,7 +2162,7 @@ export async function scanTarget(
         if (cachedEntry.mcpExtensions?.length) inventoryExtensions.push(...cachedEntry.mcpExtensions);
         if (cachedEntry.mcpComponents?.length) mcpComponents.push(...cachedEntry.mcpComponents);
         if (cachedEntry.pinningArtifacts?.length) pinningArtifacts.push(...cachedEntry.pinningArtifacts);
-        if (textPath && stats.size <= MAX_FILE_BYTES && skillPath && cachedEntry.sha256) {
+        if (textPath && stats.size <= effectiveMaxFileBytes && skillPath && cachedEntry.sha256) {
           const matchedSkillRoot = skillRoots.find((root) => root === '' || relativePath === root || relativePath.startsWith(`${root}/`));
           if (matchedSkillRoot !== undefined) {
             const list = skillFileDigests.get(matchedSkillRoot) ?? [];
@@ -2221,7 +2306,7 @@ export async function scanTarget(
       }
 
       if (textPath) {
-        if (stats.size > MAX_FILE_BYTES) {
+        if (stats.size > effectiveMaxFileBytes) {
           addSkip(inventory.skipped, 'too-large');
           for (const analyzer of analyzers) {
             if ((configPath && analyzer.id === 'configuration-structured') || (mcpPath && analyzer.id === 'mcp-structured')
@@ -2548,6 +2633,15 @@ export async function scanTarget(
   emit({ type: 'scan-progress', scanId, phase: 'memory', percent: 92, message: '正在运行签名深度静态分析、漏洞核验与运行态对账' });
 
   const runDeepWithCache = async (): Promise<DeepPluginResult> => {
+    if (scanProfile === 'quick') {
+      return {
+        status: 'skipped',
+        objectsDiscovered: 0,
+        objectsScanned: 0,
+        findings: [],
+        reason: '快速体检模式下按策略跳过深度脚本分析（切换至“标准全检”可启用）',
+      };
+    }
     if (canCacheDeep && scanCache && deepCacheKey) {
       const manifestHash = createHash('sha256')
         .update([...deepManifestEntries].sort().join('\n'))
@@ -2580,7 +2674,7 @@ export async function scanTarget(
       ...(dataDir ? { dataDirectory: dataDir } : {}),
     }),
     runDeepWithCache(),
-    options.probeLiveMcpState
+    probeLiveMcpState
       ? probeHostCliMcpReadOnly({
         adapterId: target.summary.adapterId,
         targetRoot: target.rootPath,
@@ -2600,7 +2694,10 @@ export async function scanTarget(
   deep.objectsDiscovered = deepResult.objectsDiscovered;
   deep.objectsScanned = deepResult.objectsScanned;
   if (deepResult.reason) deep.reasons.add(deepResult.reason);
-  addDrafts(deepResult.findings.map((finding) => ({
+  const filteredDeepFindings = userExclusionMatcher
+    ? deepResult.findings.filter((finding) => !userExclusionMatcher(path.resolve(target.rootPath, finding.relativePath), finding.relativePath))
+    : deepResult.findings;
+  addDrafts(filteredDeepFindings.map((finding) => ({
     ...finding,
     ...(finding.selector ? { selector: finding.selector } : {}),
   })), findings, seen, analyzers, deep.id);
@@ -2622,7 +2719,7 @@ export async function scanTarget(
   mcpReconcileAnalyzer.objectsDiscovered = mcpReconcile.items.length;
   mcpReconcileAnalyzer.objectsScanned = mcpReconcile.items.length;
   const hasRuntimeObservation = observedMcpRecords.some((rec) => rec.observedSource !== 'approval-record');
-  if (mcpReconcile.items.length > 0 && !hasRuntimeObservation && !options.probeLiveMcpState) {
+  if (mcpReconcile.items.length > 0 && !hasRuntimeObservation && !probeLiveMcpState) {
     mcpReconcileAnalyzer.reasons.add('仅发现静态配置或审批记录，未观测到实际运行态加载快照（可在扫描选项开启宿主只读 CLI 核验）');
   }
   addDrafts(mcpReconcile.findings, findings, seen, analyzers, mcpReconcileAnalyzer.id);
@@ -2684,6 +2781,8 @@ export async function scanTarget(
   const ollamaAnalyzer = analyzers.find((entry) => entry.id === 'ollama-semantic-review')!;
   const ollamaOutcome = await runLocalOllamaSemanticReview(findings, snippetsByPath, {
     enabled: Boolean(options.enableOllamaReview),
+    ...(options.ollamaBaseUrl ? { baseUrl: options.ollamaBaseUrl } : {}),
+    ...(options.ollamaModel ? { preferredModel: options.ollamaModel } : {}),
   });
   ollamaAnalyzer.status = ollamaOutcome.status;
   ollamaAnalyzer.objectsDiscovered = ollamaOutcome.objectsDiscovered;
@@ -2714,6 +2813,17 @@ export async function scanTarget(
     }
   }
 
+  if (disabledRuleSet.size > 0) {
+    for (let i = findings.length - 1; i >= 0; i -= 1) {
+      const f = findings[i]!;
+      if (disabledRuleSet.has(f.ruleId)) {
+        const owner = analyzers.find((a) => a.id === f.analyzerId);
+        if (owner && owner.findings > 0) owner.findings -= 1;
+        findings.splice(i, 1);
+      }
+    }
+  }
+
   emit({ type: 'scan-progress', scanId, phase: 'finalizing', percent: 96, message: '正在生成安全建议' });
   const completed = Date.now();
   const skipSummary = toSkipSummary(inventory.skipped);
@@ -2725,6 +2835,7 @@ export async function scanTarget(
     'ollama-semantic-review',
     'session-context-audit',
     'installed-extension-code',
+    ...(scanProfile === 'quick' ? ['deep-yara-ast'] : []),
   ]);
   const partial = skipSummary.length > 0 || analyzerCoverage.some(
     (entry) => entry.status === 'degraded' || (!optionalEnhancerIds.has(entry.id) && entry.status !== 'completed'),

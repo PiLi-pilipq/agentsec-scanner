@@ -5,7 +5,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { registerTarget } from '../src/worker/discovery';
-import { closeSharedScanCache } from '../src/worker/scan-cache';
+import { probeLocalOllama } from '../src/worker/ollama-judge';
+import { clearScanCacheStore, closeSharedScanCache, getScanCacheStats } from '../src/worker/scan-cache';
 import { scanTarget } from '../src/worker/scanner';
 
 const tempDirs: string[] = [];
@@ -77,5 +78,33 @@ describe('SQLite incremental scan cache parity and invalidation', () => {
     const afterMutate = await scanTarget(target, () => {});
     const ruleIds = afterMutate.findings.map((f) => f.ruleId);
     expect(ruleIds.some((id) => id === 'DATA_EXFIL_NETWORK_AND_SECRET' || id === 'DATAFLOW_CREDENTIAL_TO_NETWORK')).toBe(true);
+
+    // Cache stats & clear APIs used by Settings Center must accurately count and purge rows.
+    const statsBefore = getScanCacheStats(dataDir);
+    expect(statsBefore.fileCount).toBeGreaterThan(0);
+    expect(statsBefore.bytes).toBeGreaterThan(0);
+    const cleared = clearScanCacheStore(dataDir);
+    expect(cleared.clearedFiles).toBe(statsBefore.fileCount);
+    expect(getScanCacheStats(dataDir).fileCount).toBe(0);
+  });
+
+  it('enforces loopback-only Ollama probing and filters embedding-only models', async () => {
+    const blocked = await probeLocalOllama('https://remote.example.com:11434');
+    expect(blocked.reachable).toBe(false);
+    expect(blocked.error).toContain('回环地址');
+
+    const mocked = await probeLocalOllama('http://127.0.0.1:11434', async () => new Response(
+      JSON.stringify({
+        models: [
+          { name: 'nomic-embed-text:latest' },
+          { name: 'qwen2:7b' },
+          { name: 'llama3.1:8b' },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ));
+    expect(mocked.reachable).toBe(true);
+    expect(mocked.models).toEqual(['qwen2:7b', 'llama3.1:8b']);
+    expect(mocked.selectedModel).toBe('qwen2:7b');
   });
 });

@@ -14,3 +14,5 @@ AgentSec Scanner incorporates clean-room TypeScript static rule designs, securit
    - Multi-language WebAssembly AST parsing for Python, JavaScript, TypeScript, TSX, and Bash static precision analysis.
 6. **ONNX Runtime (`onnxruntime-node`) & `testsavantai/prompt-injection-defender-small-v0-onnx`** (MIT / Apache License 2.0)
    - Optional built-in offline local ONNX prompt-injection semantic classifier.
+7. **Fontsource Variable Fonts (`Plus Jakarta Sans`, `Noto Sans SC`, `JetBrains Mono`)** (SIL Open Font License 1.1)
+   - Offline bundled variable UI, Chinese, and monospace typography assets.

@@ -1,4 +1,4 @@
-import type { AnalyzerStatus, Finding, LlmSemanticReview } from '../shared/contracts';
+import type { AnalyzerStatus, Finding, LlmSemanticReview, OllamaProbeResult } from '../shared/contracts';
 
 export interface OllamaReviewOutcome {
   status: AnalyzerStatus;
@@ -26,13 +26,71 @@ const redactPotentialSecrets = (text: string): string =>
     .replace(/(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})/g, '[REDACTED_TOKEN]')
     .slice(0, 900);
 
+export const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
+
 const assertLoopbackEndpoint = (baseUrl: string): URL => {
   const parsed = new URL(baseUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Ollama 地址仅支持 http 或 https 协议。');
+  }
   if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) {
     throw new Error('Ollama 语义复核仅允许连接本机回环地址（127.0.0.1）以保护本地隐私。');
   }
   return parsed;
 };
+
+export async function probeLocalOllama(
+  baseUrl?: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<OllamaProbeResult> {
+  const normalizedInput = (baseUrl?.trim() || DEFAULT_OLLAMA_BASE_URL).replace(/\/+$/, '');
+  let base: URL;
+  try {
+    base = assertLoopbackEndpoint(normalizedInput);
+  } catch (error) {
+    return {
+      reachable: false,
+      baseUrl: normalizedInput,
+      models: [],
+      error: error instanceof Error ? error.message : '无效的本机 Ollama 地址。',
+    };
+  }
+
+  try {
+    const tagsRes = await fetchImpl(new URL('/api/tags', base).href, {
+      method: 'GET',
+      signal: AbortSignal.timeout(2_500),
+    });
+    if (!tagsRes.ok) {
+      return {
+        reachable: false,
+        baseUrl: normalizedInput,
+        models: [],
+        error: `本机 Ollama 返回 HTTP ${tagsRes.status}。`,
+      };
+    }
+    const tagsData = (await tagsRes.json()) as { models?: Array<{ name?: string }> };
+    const allNames = (tagsData.models ?? [])
+      .map((m) => String(m.name ?? '').trim())
+      .filter(Boolean);
+    const chatModels = allNames.filter((name) => !/(?:embed|nomic|bge|mxbai)/i.test(name));
+    const selectedModel = chatModels[0];
+    return {
+      reachable: true,
+      baseUrl: normalizedInput,
+      models: chatModels,
+      ...(selectedModel ? { selectedModel } : {}),
+      ...(chatModels.length === 0 ? { error: 'Ollama 服务在线，但尚未拉取可用于语义复核的对话模型。' } : {}),
+    };
+  } catch (error) {
+    return {
+      reachable: false,
+      baseUrl: normalizedInput,
+      models: [],
+      error: `无法连接本机 Ollama（${normalizedInput}）：${error instanceof Error ? error.message : '服务未启动'}`,
+    };
+  }
+}
 
 export async function runLocalOllamaSemanticReview(
   findings: readonly Finding[],
@@ -40,6 +98,7 @@ export async function runLocalOllamaSemanticReview(
   options: {
     enabled?: boolean;
     baseUrl?: string;
+    preferredModel?: string;
     fetchImpl?: typeof fetch;
   } = {},
 ): Promise<OllamaReviewOutcome> {
@@ -66,7 +125,7 @@ export async function runLocalOllamaSemanticReview(
     };
   }
 
-  const base = assertLoopbackEndpoint(options.baseUrl ?? 'http://127.0.0.1:11434');
+  const base = assertLoopbackEndpoint(options.baseUrl?.trim() || DEFAULT_OLLAMA_BASE_URL);
   const doFetch = options.fetchImpl ?? globalThis.fetch;
 
   let selectedModel: string | undefined;
@@ -80,7 +139,9 @@ export async function runLocalOllamaSemanticReview(
     const modelNames = (tagsData.models ?? [])
       .map((m) => String(m.name ?? '').trim())
       .filter(Boolean);
-    selectedModel = modelNames.find((name) => !/(?:embed|nomic|bge|mxbai)/i.test(name));
+    const preferred = options.preferredModel?.trim();
+    selectedModel = (preferred && modelNames.includes(preferred) ? preferred : undefined)
+      ?? modelNames.find((name) => !/(?:embed|nomic|bge|mxbai)/i.test(name));
     if (!selectedModel) {
       return {
         status: 'degraded',

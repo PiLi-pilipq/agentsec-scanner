@@ -13,14 +13,18 @@ import type {
   WorkerMessageInput,
   WorkerRequest,
 } from '../shared/contracts';
-import { WORKER_SCHEMA_VERSION } from '../shared/contracts';
+import { QUICK_RULE_PACK_VERSION, WORKER_SCHEMA_VERSION } from '../shared/contracts';
 import { workerRequestSchema } from '../shared/schemas';
-import { shutdownDeepPluginDaemon } from './deep-plugin';
+import { getVerifiedDeepPluginIdentity, shutdownDeepPluginDaemon } from './deep-plugin';
 import { discoverTargets, registerTarget, type InternalTarget } from './discovery';
 import { buildFindingPreview, resolveSafeFindingPath } from './finding-inspector';
+import { probeLocalOllama } from './ollama-judge';
+import { inspectOnnxModelStatus } from './onnx-semantic-guard';
 import { RemediationStore } from './remediation';
+import { buildFormattedReport } from './report-exporter';
+import { listRuleCatalog } from './rule-catalog';
 import { buildSarifReport } from './sarif';
-import { closeSharedScanCache } from './scan-cache';
+import { clearScanCacheStore, closeSharedScanCache, getScanCacheStats } from './scan-cache';
 import { scanTarget } from './scanner';
 import { WorkerStateStore } from './state-store';
 import { TrustStore } from './trust-store';
@@ -286,6 +290,16 @@ if (!isMainThread && parentPort) {
         payload = buildSarifReport(scan);
         break;
       }
+      case 'export-report': {
+        const scan = stateStore.getScan(request.scanId);
+        if (!scan) throw new Error('扫描结果已失效，请重新扫描后再导出报告。');
+        payload = buildFormattedReport(scan, request.format, request.redactPaths);
+        break;
+      }
+      case 'list-rules': {
+        payload = listRuleCatalog();
+        break;
+      }
       case 'plan-fixes': {
         const scan = stateStore.getScan(request.scanId);
         if (!scan) throw new Error('扫描结果已失效，请重新扫描后再导出。');
@@ -457,6 +471,49 @@ if (!isMainThread && parentPort) {
       case 'scan-history':
         payload = stateStore.listScans(request.targetId);
         break;
+      case 'get-diagnostics': {
+        const cacheStats = getScanCacheStats(dataDirectory);
+        const onnxStatus = inspectOnnxModelStatus();
+        let pluginIdentity: Awaited<ReturnType<typeof getVerifiedDeepPluginIdentity>> = null;
+        let pluginError: string | undefined;
+        try {
+          pluginIdentity = await getVerifiedDeepPluginIdentity();
+          if (!pluginIdentity) {
+            pluginError = process.env.AGENTSEC_DEEP_PLUGIN_MANIFEST
+              ? '深度分析插件验签未通过或清单不可用'
+              : '未配置外部深度分析插件清单';
+          }
+        } catch (err) {
+          pluginError = err instanceof Error ? err.message : '深度分析插件验签失败';
+        }
+        payload = {
+          rulePackVersion: QUICK_RULE_PACK_VERSION,
+          dataDirectory,
+          cacheFileCount: cacheStats.fileCount,
+          cacheDeepCount: cacheStats.deepCount,
+          cacheBytes: cacheStats.bytes,
+          deepPluginVerified: Boolean(pluginIdentity),
+          ...(pluginIdentity ? {
+            deepPluginId: pluginIdentity.id,
+            deepPluginVersion: pluginIdentity.version,
+            deepPluginSha256: pluginIdentity.entrypointSha256,
+          } : {}),
+          ...(pluginError ? { deepPluginError: pluginError } : {}),
+          onnxAvailable: onnxStatus.available,
+          onnxModelName: onnxStatus.modelName,
+          onnxModelBytes: onnxStatus.modelBytes,
+          treeSitterLanguages: ['Python', 'JavaScript', 'TypeScript', 'TSX', 'Bash'],
+        };
+        break;
+      }
+      case 'clear-scan-cache': {
+        payload = clearScanCacheStore(dataDirectory);
+        break;
+      }
+      case 'probe-ollama': {
+        payload = await probeLocalOllama(request.baseUrl);
+        break;
+      }
     }
     send({ type: 'response', requestId: request.requestId, ok: true, payload });
   };

@@ -14,9 +14,9 @@ const emit = defineEmits<{ cancel: [] }>();
 const stages = [
   { label: '目录与文件清点', detail: '扫描相关目录、识别配置文件与依赖清单', icon: FolderSearch, threshold: 15 },
   { label: '配置与权限检查', detail: '审查沙箱设置、命令执行权限与自动审批策略', icon: Settings2, threshold: 40 },
-  { label: '技能与脚本审计', detail: '检测隐藏注入字符、越权行为与敏感数据流向', icon: Cpu, threshold: 68 },
+  { label: '技能与脚本审计', detail: '检测恶意指令、越权操作与隐私外传风险', icon: Cpu, threshold: 68 },
   { label: 'MCP 与记忆库核验', detail: '核查 MCP 服务配置、完整性变更与本地存储风险', icon: Network, threshold: 88 },
-  { label: '深度行为分析', detail: '执行多维度特征匹配、跨文件关联与风险汇总', icon: FileCheck2, threshold: 100 },
+  { label: '综合风险评估', detail: '综合评估安全风险并生成修复建议', icon: FileCheck2, threshold: 100 },
 ];
 
 const stageState = (percent: number, index: number): 'done' | 'active' | 'pending' => {
@@ -40,7 +40,7 @@ const stageState = (percent: number, index: number): 'done' | 'active' | 'pendin
               进度 {{ batch.currentIndex }} / {{ batch.total }} · 当前：{{ batch.currentTargetName || target?.name || '智能体' }}
             </template>
             <template v-else>
-              {{ target?.name ?? '智能体' }} · 正在执行 AST 与语义安全分析
+              {{ target?.name ?? '智能体' }} · 正在进行本地安全检查
             </template>
           </p>
         </div>

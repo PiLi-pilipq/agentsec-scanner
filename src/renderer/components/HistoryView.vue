@@ -59,9 +59,9 @@ const quarantineStatusLabel: Record<QuarantineItem['status'], string> = {
 };
 
 const trustScopeLabel: Record<TrustEntry['scope'], string> = {
-  finding: '单条规则指纹',
-  file: '文件指纹',
-  skill: '技能目录指纹',
+  finding: '单条风险',
+  file: '整个文件',
+  skill: '整个技能',
 };
 
 const trustStatusLabel: Record<TrustEntry['status'], string> = {
@@ -156,7 +156,7 @@ const handlePurgeClick = (item: QuarantineItem): void => {
           <span class="kpi-icon-chip"><Fingerprint :size="14" /></span>
         </div>
         <strong>{{ activeTrustCount }} <small>条生效中</small></strong>
-        <p>基于 SHA-256 指纹校验，内容变更自动失效</p>
+        <p>自动监测文件变动，内容被修改后自动恢复检查</p>
       </div>
       <div class="kpi-card tone-clean">
         <div class="kpi-head-row">
@@ -261,7 +261,7 @@ const handlePurgeClick = (item: QuarantineItem): void => {
     <div v-else-if="activeTab === 'trust'" class="history-table">
       <div class="section-toolbar">
         <div>
-          <h2>信任名单（内容指纹防篡改）</h2>
+          <h2>信任名单（防篡改保护）</h2>
           <span>仅对内容未发生变化的当前版本生效；一旦文件被修改，信任将自动失效并重新预警</span>
         </div>
         <button
@@ -288,12 +288,12 @@ const handlePurgeClick = (item: QuarantineItem): void => {
               <span
                 class="transaction-state"
                 :class="entry.status === 'active' ? 'applied' : entry.status === 'tampered' ? 'failed' : 'rolled_back'"
+                :title="`防篡改校验摘要：${entry.contentHash.slice(0, 12)}`"
               >
                 {{ trustStatusLabel[entry.status] }}
               </span>
               <span class="kind-tag">{{ trustScopeLabel[entry.scope] }}</span>
               <span class="mono-pill">{{ entry.targetName }}</span>
-              <code class="rule-inline-code">sha256:{{ entry.contentHash.slice(0, 12) }}</code>
               <span class="history-time"><Clock3 :size="13" />{{ formatTime(entry.createdAt) }}</span>
             </div>
             <b class="zone-path">{{ entry.relativePath }}<template v-if="entry.ruleId"> · {{ entry.ruleId }}</template></b>
@@ -358,9 +358,9 @@ const handlePurgeClick = (item: QuarantineItem): void => {
           <span>{{ scan.counts.total }} 项（高危 {{ scan.counts.high }}）</span>
           <span class="mono-cell">
             <template v-if="scan.diff">
-              +{{ scan.diff.counts.new }} / -{{ scan.diff.counts.resolved }}<template v-if="scan.diff.counts.unverified > 0"> / ?{{ scan.diff.counts.unverified }}</template>
+              新增 {{ scan.diff.counts.new }} · 解决 {{ scan.diff.counts.resolved }}<template v-if="scan.diff.counts.unverified > 0"> · 未覆盖 {{ scan.diff.counts.unverified }}</template>
             </template>
-            <template v-else>首次基线</template>
+            <template v-else>首次扫描</template>
           </span>
           <button class="row-action" type="button" @click="emit('open-scan', scan)">
             <FileText :size="15" />查看报告

@@ -1,15 +1,23 @@
 <script setup lang="ts">
-import { AlertCircle, CheckCircle2, Info, PackageX, ScanSearch, ShieldCheck, X } from '@lucide/vue';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Info,
+  PackageX,
+  ScanSearch,
+  ShieldCheck,
+  X,
+} from '@lucide/vue';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AgentDiscoveryView from './components/AgentDiscoveryView.vue';
 import BatchRemediationModal from './components/BatchRemediationModal.vue';
-import BottomStatusBar from './components/BottomStatusBar.vue';
 import HistoryView from './components/HistoryView.vue';
 import ResultsView from './components/ResultsView.vue';
 import ScanProgressView from './components/ScanProgressView.vue';
+import SettingsView from './components/SettingsView.vue';
 import StatusRail from './components/StatusRail.vue';
 import TopBar from './components/TopBar.vue';
-import { useScanner } from './composables/use-scanner';
+import { useScanner, type UiPreferences } from './composables/use-scanner';
 
 const scanner = useScanner();
 const searchQuery = ref('');
@@ -18,12 +26,30 @@ const searchEnabled = computed(() =>
   || (scanner.view.value === 'results' && Boolean(scanner.scanResult.value)),
 );
 const searchPlaceholder = computed(() => scanner.view.value === 'results'
-  ? '搜索风险标题、规则编号、OWASP 标准或文件路径…'
+  ? '搜索风险标题、规则编号、OWASP 或路径…'
   : scanner.view.value === 'history'
     ? '搜索隔离文件、信任记录或回滚历史…'
     : scanner.view.value === 'discovery'
       ? '搜索已发现的 AI 应用名称或类型…'
-      : '扫描完成后可搜索安全报告');
+      : scanner.view.value === 'settings'
+        ? '当前页面无需搜索'
+        : '扫描完成后可搜索安全报告');
+
+const topBarTitle = computed(() => {
+  if (scanner.view.value === 'discovery') return '本机 AI 智能体总览';
+  if (scanner.view.value === 'scanning') {
+    return scanner.batchState.active
+      ? `批量安全扫描 (${scanner.batchState.currentIndex}/${scanner.batchState.total})`
+      : `正在扫描 · ${scanner.selectedTarget.value?.name ?? '智能体'}`;
+  }
+  if (scanner.view.value === 'results') {
+    return scanner.scanResult.value
+      ? `${scanner.scanResult.value.target.name} · 风险与修复`
+      : '风险与修复';
+  }
+  if (scanner.view.value === 'settings') return '设置中心';
+  return '隔离与恢复中心';
+});
 
 const enabledOptionCount = computed(() =>
   [
@@ -41,14 +67,22 @@ const activeQuarantineCount = computed(() =>
   scanner.quarantineItems.value.filter((item) => item.status === 'quarantined').length,
 );
 
-const openGlobalScanConfig = (): void => {
-  if (scanner.view.value !== 'discovery') scanner.showDiscovery();
-  scanner.openScanConfig();
+const updateUiPref = <K extends keyof UiPreferences>(key: K, value: UiPreferences[K]): void => {
+  scanner.uiPrefs[key] = value;
+};
+
+const updateScanOption = (key: keyof typeof scanner.scanOptions, value: boolean | string | number): void => {
+  (scanner.scanOptions as Record<string, unknown>)[key] = value;
 };
 
 watch(scanner.view, () => { searchQuery.value = ''; });
 
 const handleGlobalKeydown = (event: KeyboardEvent): void => {
+  if ((event.metaKey || event.ctrlKey) && event.key === ',') {
+    event.preventDefault();
+    if (!scanner.busy.value) scanner.showSettings();
+    return;
+  }
   if (event.key !== 'Escape' || scanner.busy.value) return;
   if (scanner.pendingBatch.value) scanner.closeBatchWizard();
   else if (scanner.pendingRemediation.value) scanner.cancelRemediation();
@@ -62,16 +96,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
 
 <template>
   <div class="app-shell">
-    <TopBar
-      v-model="searchQuery"
-      :search-enabled="searchEnabled"
-      :search-placeholder="searchPlaceholder"
-      :theme="scanner.theme.value"
-      :enabled-option-count="enabledOptionCount"
-      @home="scanner.showDiscovery"
-      @toggle-theme="scanner.toggleTheme"
-      @open-config="openGlobalScanConfig"
-    />
     <StatusRail
       :targets="scanner.targets.value"
       :results-by-target="scanner.resultsByTarget"
@@ -79,11 +103,28 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
       :selected-target-id="scanner.selectedTargetId.value"
       :active-view="scanner.view.value"
       :quarantine-count="activeQuarantineCount"
+      :busy="scanner.busy.value"
+      :scanned-count="scannedCount"
+      :enabled-option-count="enabledOptionCount"
       @select="(id) => scanner.showSecurity(id)"
       @discover="scanner.showDiscovery"
       @security="() => scanner.showSecurity()"
       @history="() => scanner.showHistory()"
+      @settings="() => scanner.showSettings()"
+      @open-config="scanner.openScanConfig"
     />
+
+    <TopBar
+      v-model="searchQuery"
+      :page-title="topBarTitle"
+      :search-enabled="searchEnabled"
+      :search-placeholder="searchPlaceholder"
+      :theme="scanner.theme.value"
+      :enabled-option-count="enabledOptionCount"
+      @set-theme="scanner.setTheme"
+      @open-config="scanner.openScanConfig"
+    />
+
     <main class="workspace">
       <Transition name="toast-slide">
         <div v-if="scanner.error.value" class="toast error" role="alert">
@@ -107,8 +148,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           :targets="scanner.targets.value"
           :results-by-target="scanner.resultsByTarget"
           :suppressed-ids="scanner.suppressedIds.value"
-          :options="scanner.scanOptions"
-          :config-open="scanner.scanConfigOpen.value"
           :busy="scanner.busy.value"
           :completed="scanner.discoveryCompleted.value"
           :query="searchQuery"
@@ -116,9 +155,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           @scan-all="scanner.scanAllTargets"
           @scan-unscanned="scanner.scanUnscannedTargets"
           @choose="scanner.chooseTarget"
-          @open-config="scanner.openScanConfig"
-          @close-config="scanner.closeScanConfig"
-          @update-option="(key, val) => { scanner.scanOptions[key] = val; }"
           @quick-scan="(id) => scanner.startScan(id)"
           @view-report="(id) => scanner.showSecurity(id)"
         />
@@ -136,6 +172,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           :result="scanner.scanResult.value"
           :suppressed-ids="scanner.suppressedIds.value"
           :is-historical-snapshot="scanner.isHistoricalSnapshot.value"
+          :auto-expand-preview="scanner.uiPrefs.autoExpandPreview"
+          :hide-low-by-default="scanner.uiPrefs.hideLowByDefault"
+          :report-format="scanner.uiPrefs.reportFormat"
           :busy="scanner.busy.value"
           :query="searchQuery"
           :last-fix-feedback="scanner.lastFixFeedback.value"
@@ -161,9 +200,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           <div class="empty-results-card">
             <span class="empty-results-icon"><ShieldCheck :size="28" /></span>
             <h1>暂无安全报告</h1>
-            <p>请先前往「智能体扫描」选择目标执行扫描，完成后可在此查看风险详情并一键修复。</p>
+            <p>请先前往「总览与扫描」选择目标执行扫描，完成后可在此查看风险详情并一键修复。</p>
             <button type="button" class="primary-action glow-btn" @click="scanner.showDiscovery">
-              <ScanSearch :size="16" />前往智能体扫描
+              <ScanSearch :size="16" />前往总览与扫描
             </button>
           </div>
         </section>
@@ -183,6 +222,38 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           @remove-trust="scanner.removeTrustEntry"
           @prune-trust="scanner.pruneStaleTrustEntries"
           @open-scan="scanner.openHistoricalScan"
+        />
+        <SettingsView
+          v-else-if="scanner.view.value === 'settings'"
+          key="settings"
+          v-model:active-section="scanner.settingsSection.value"
+          :theme="scanner.theme.value"
+          :ui-prefs="scanner.uiPrefs"
+          :scan-options="scanner.scanOptions"
+          :targets="scanner.targets.value"
+          :rule-catalog="scanner.ruleCatalog.value"
+          :suppressed-count="scanner.suppressedIds.value.length"
+          :diagnostics="scanner.diagnostics.value"
+          :diagnostics-loading="scanner.diagnosticsLoading.value"
+          :ollama-probe="scanner.ollamaProbe.value"
+          :ollama-probing="scanner.ollamaProbing.value"
+          :busy="scanner.busy.value"
+          @set-theme="scanner.setTheme"
+          @update-pref="updateUiPref"
+          @update-scan-option="updateScanOption"
+          @apply-profile="scanner.applyScanProfile"
+          @add-exclusion="scanner.addExclusionPath"
+          @remove-exclusion="scanner.removeExclusionPath"
+          @pick-exclusion-dir="scanner.pickExclusionDirectory"
+          @toggle-excluded-target="scanner.toggleExcludedTarget"
+          @toggle-rule="scanner.toggleRuleDisabled"
+          @reset-rules="scanner.resetAllRules"
+          @reset-offline="scanner.resetScanOptionsToOffline"
+          @probe-ollama="scanner.probeOllama"
+          @refresh-diagnostics="scanner.loadDiagnostics"
+          @clear-cache="scanner.clearScanCache"
+          @clear-suppressed="scanner.clearAllSuppressedFindings"
+          @open-data-dir="scanner.openDataDirectory"
         />
       </Transition>
 
@@ -219,7 +290,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
 
           <dl class="inspector-meta-grid">
             <dt>涉及文件</dt><dd>{{ scanner.pendingRemediation.value.relativePath }}</dd>
-            <dt>预计解决风险</dt><dd>{{ scanner.pendingRemediation.value.impactedFindingCount }} 项（{{ scanner.pendingRemediation.value.impactedRules.join(', ') }}）</dd>
+            <dt>预计解决风险</dt><dd>{{ scanner.pendingRemediation.value.impactedFindingCount }} 项</dd>
             <dt>安全保障</dt>
             <dd class="reversible-dd">
               <ShieldCheck :size="14" />
@@ -236,7 +307,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
 
           <div v-if="scanner.pendingRemediation.value.diffLines?.length" class="diff-preview-box">
             <div class="diff-preview-head">
-              <span>变更预览（Diff）</span>
+              <span>修改内容预览</span>
               <span>红色为移除/替换前 · 绿色为新增/调整后</span>
             </div>
             <div class="diff-preview-lines" role="region" aria-label="修复变更预览">
@@ -257,7 +328,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
               <b>{{ scanner.pendingRemediation.value.quarantineInfo.kind === 'skill' ? '技能目录隔离预览' : '可疑文件隔离预览' }}</b>
               <span>
                 将 <code>{{ scanner.pendingRemediation.value.quarantineInfo.sourceRelativePath }}</code>
-                （共 {{ scanner.pendingRemediation.value.quarantineInfo.fileCount }} 个文件）移至本地隔离区并记录 SHA-256 校验清单。
+                （共 {{ scanner.pendingRemediation.value.quarantineInfo.fileCount }} 个文件）移入本地隔离区（不会删除原文件，随时可还原）。
               </span>
             </div>
           </div>
@@ -281,7 +352,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
           <dl class="inspector-meta-grid">
             <dt>配置文件</dt><dd>{{ scanner.pendingMcpDisable.value.relativePath }}</dd>
             <dt>启动命令 / 地址</dt><dd>{{ scanner.pendingMcpDisable.value.commandOrUrl }}</dd>
-            <dt>关联告警</dt><dd>{{ scanner.pendingMcpDisable.value.impactedFindingCount }} 项（{{ scanner.pendingMcpDisable.value.impactedRules.join(', ') }}）</dd>
+            <dt>关联告警</dt><dd>{{ scanner.pendingMcpDisable.value.impactedFindingCount }} 项</dd>
           </dl>
           <div class="modal-actions">
             <button type="button" class="secondary-action" :disabled="scanner.busy.value" @click="scanner.cancelMcpDisable">取消</button>
@@ -292,11 +363,5 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleGlobalKeydown)
         </div>
       </div>
     </main>
-    <BottomStatusBar
-      :busy="scanner.busy.value"
-      :target-count="scanner.targets.value.length"
-      :scanned-count="scannedCount"
-      :enabled-option-count="enabledOptionCount"
-    />
   </div>
 </template>

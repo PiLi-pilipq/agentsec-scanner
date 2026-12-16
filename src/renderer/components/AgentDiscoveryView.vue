@@ -1,27 +1,17 @@
 <script setup lang="ts">
 import {
-  Activity,
+  ArrowRight,
   ArrowUpDown,
   BotOff,
   CheckCircle2,
-  ChevronRight,
-  Cpu,
-  Database,
-  FolderCog,
   FolderPlus,
-  Globe,
   Layers,
-  Network,
   RefreshCw,
   ScanLine,
   ScanSearch,
-  ShieldAlert,
-  ShieldCheck,
-  Wrench,
-  X,
 } from '@lucide/vue';
 import { computed, ref } from 'vue';
-import type { ScanOptions, ScanResult, TargetSummary } from '../../shared/contracts';
+import type { ScanResult, TargetSummary } from '../../shared/contracts';
 import { computeSecurityScore, hasSubstantiveCoverageGap, summarizeEffectiveRisks } from '../utils/score';
 import AgentAvatar from './AgentAvatar.vue';
 
@@ -29,14 +19,6 @@ const props = defineProps<{
   targets: TargetSummary[];
   resultsByTarget: Readonly<Record<string, ScanResult>>;
   suppressedIds?: readonly string[];
-  options: {
-    enableOsvSupplyChain: boolean;
-    enableOllamaReview: boolean;
-    includeSessionContext: boolean;
-    probeLiveMcpState: boolean;
-    includeInstalledExtensions: boolean;
-  };
-  configOpen: boolean;
   busy: boolean;
   completed: boolean;
   query: string;
@@ -47,9 +29,6 @@ const emit = defineEmits<{
   'scan-all': [];
   'scan-unscanned': [];
   choose: [];
-  'open-config': [];
-  'close-config': [];
-  'update-option': [key: keyof ScanOptions, value: boolean];
   'quick-scan': [targetId: string];
   'view-report': [targetId: string];
 }>();
@@ -160,6 +139,8 @@ const postureStats = computed(() => {
   let scanned = 0;
   let riskyAgents = 0;
   let highFindings = 0;
+  let mediumFindings = 0;
+  let lowFindings = 0;
   let totalFindings = 0;
   let actionableFixes = 0;
   let scoreSum = 0;
@@ -171,6 +152,8 @@ const postureStats = computed(() => {
     const effective = summarizeEffectiveRisks(res, props.suppressedIds ?? []);
     if (effective.total > 0) riskyAgents += 1;
     highFindings += effective.high;
+    mediumFindings += effective.medium;
+    lowFindings += effective.low;
     totalFindings += effective.total;
     actionableFixes += res.findings.filter((f) => Boolean(f.recipeId)).length;
     if (res.filesScanned > 0) {
@@ -180,12 +163,47 @@ const postureStats = computed(() => {
   }
   const avgScore = scoredCount > 0 ? Math.round(scoreSum / scoredCount) : null;
   const unscannedCount = Math.max(0, props.targets.length - scanned);
-  return { scanned, unscannedCount, riskyAgents, highFindings, totalFindings, actionableFixes, avgScore };
+  return {
+    scanned,
+    unscannedCount,
+    riskyAgents,
+    highFindings,
+    mediumFindings,
+    lowFindings,
+    totalFindings,
+    actionableFixes,
+    avgScore,
+  };
+});
+
+const HERO_RING_CIRCUMFERENCE = 2 * Math.PI * 26;
+const heroGaugeOffset = computed(() => {
+  const score = postureStats.value.avgScore ?? 0;
+  return HERO_RING_CIRCUMFERENCE * (1 - Math.max(0, Math.min(100, score)) / 100);
+});
+
+const heroHeadline = computed(() => {
+  const s = postureStats.value;
+  if (s.scanned === 0) return `已识别 ${props.targets.length} 个本机 AI 应用，随时开始体检`;
+  if (s.highFindings > 0) return `发现 ${s.highFindings} 项高危待处置，建议优先查看`;
+  if (s.totalFindings > 0) return `未发现高危隐患，另有 ${s.totalFindings} 项中低风险提示`;
+  return '本机智能体整体安全态势良好';
+});
+
+const heroSubline = computed(() => {
+  const s = postureStats.value;
+  if (s.scanned === 0) {
+    return '点击右上角「全部扫描」，即可一键检查本机 AI 应用的配置与扩展安全。';
+  }
+  const fixPart = s.actionableFixes > 0
+    ? `，其中 ${s.actionableFixes} 项支持一键修复（可撤回）`
+    : '';
+  return `已检查 ${s.scanned} / ${props.targets.length} 个本机 AI 应用，发现 ${s.totalFindings} 项风险（涉及 ${s.riskyAgents} 个应用）${fixPart}。`;
 });
 
 const visibleGroupChips = computed(() => {
   const items: Array<{ key: 'coding' | 'desktop' | 'project' | 'ecosystem'; label: string; count: number }> = [
-    { key: 'coding', label: '编程与 CLI', count: groupCounts.value.coding },
+    { key: 'coding', label: '编程与终端', count: groupCounts.value.coding },
     { key: 'desktop', label: '桌面与 IDE', count: groupCounts.value.desktop },
     { key: 'project', label: '项目工作区', count: groupCounts.value.project },
     { key: 'ecosystem', label: 'Skill 与 MCP', count: groupCounts.value.ecosystem },
@@ -199,7 +217,7 @@ const visibleGroupChips = computed(() => {
     <header class="page-header discovery-page-header">
       <div>
         <h1>本机 AI 智能体总览</h1>
-        <p>自动识别本机安装的 AI 应用与扩展，扫描完成后可点击任意条目查看证据并一键修复。</p>
+        <p>自动识别本机安装的 AI 应用、Skill 扩展与 MCP 服务，点击任意条目查看证据并安全修复。</p>
       </div>
       <div class="page-actions">
         <button class="secondary-action" type="button" :disabled="busy" @click="emit('choose')">
@@ -215,7 +233,7 @@ const visibleGroupChips = computed(() => {
           :disabled="busy"
           @click="emit('scan-unscanned')"
         >
-          <ScanLine :size="14" />仅扫未检 ({{ postureStats.unscannedCount }})
+          <ScanLine :size="14" />扫描未检应用 ({{ postureStats.unscannedCount }})
         </button>
         <button v-if="completed && targets.length > 0" class="primary-action" type="button" :disabled="busy" @click="emit('scan-all')">
           <Layers :size="14" />全部扫描 ({{ targets.length }})
@@ -245,7 +263,7 @@ const visibleGroupChips = computed(() => {
       </div>
 
       <button v-if="!busy" class="primary-action radar-action" type="button" @click="emit('scan')">
-        <ScanSearch :size="16" />开始扫描本机智能体
+        <ScanSearch :size="16" />识别本机 AI 应用
       </button>
 
       <div class="radar-host-chips" aria-label="支持自动识别的典型智能体">
@@ -256,54 +274,58 @@ const visibleGroupChips = computed(() => {
     </section>
 
     <template v-else>
-      <div class="posture-kpi-grid four-col">
-        <div
-          class="kpi-card"
-          :class="postureStats.avgScore === null ? 'tone-neutral' : scoreToneFor(postureStats.avgScore) === 'clean' ? 'tone-clean' : scoreToneFor(postureStats.avgScore) === 'medium' ? 'tone-warn' : 'tone-danger'"
-        >
-          <div class="kpi-head-row">
-            <span>综合安全评分</span>
-            <span class="kpi-icon-chip"><Activity :size="14" /></span>
+      <!-- Scheme B: Security Command Hero Banner -->
+      <section class="command-hero-banner" aria-label="综合安全态势">
+        <div class="command-hero-main">
+          <div
+            class="hero-gauge-wrap"
+            :class="postureStats.avgScore === null ? 'tone-neutral' : `tone-${scoreToneFor(postureStats.avgScore)}`"
+          >
+            <svg class="hero-gauge-svg" viewBox="0 0 64 64" aria-hidden="true">
+              <circle cx="32" cy="32" r="26" class="hero-gauge-bg" />
+              <circle
+                v-if="postureStats.avgScore !== null"
+                cx="32"
+                cy="32"
+                r="26"
+                class="hero-gauge-fg"
+                :stroke-dasharray="HERO_RING_CIRCUMFERENCE"
+                :stroke-dashoffset="heroGaugeOffset"
+              />
+            </svg>
+            <div class="hero-gauge-center">
+              <strong>{{ postureStats.avgScore === null ? '—' : postureStats.avgScore }}</strong>
+              <small v-if="postureStats.avgScore !== null">分</small>
+            </div>
           </div>
-          <strong>
-            {{ postureStats.avgScore === null ? '—' : postureStats.avgScore }}
-            <small v-if="postureStats.avgScore !== null">/ 100</small>
-          </strong>
-          <p>{{ postureStats.avgScore === null ? '完成任意扫描后自动计算' : postureStats.avgScore >= 85 ? '整体安全状况良好' : '建议优先处置高风险项' }}</p>
+
+          <div class="command-hero-copy">
+            <h2>{{ heroHeadline }}</h2>
+            <p>{{ heroSubline }}</p>
+          </div>
         </div>
 
-        <div class="kpi-card tone-accent">
-          <div class="kpi-head-row">
-            <span>已扫描应用</span>
-            <span class="kpi-icon-chip"><ShieldCheck :size="14" /></span>
-          </div>
-          <strong>{{ postureStats.scanned }} <small>/ {{ targets.length }}</small></strong>
-          <p>{{ postureStats.scanned === 0 ? '点击右上角“全部扫描”开始体检' : `覆盖 ${Math.round((postureStats.scanned / Math.max(targets.length, 1)) * 100)}% 已识别应用` }}</p>
-        </div>
-
-        <button
-          type="button"
-          class="kpi-card interactive"
-          :class="[postureStats.highFindings > 0 ? 'tone-danger' : 'tone-clean', { active: activeGroup === 'risky' }]"
-          @click="activeGroup = activeGroup === 'risky' ? 'all' : 'risky'"
-        >
-          <div class="kpi-head-row">
-            <span>待处理高风险</span>
-            <span class="kpi-icon-chip"><ShieldAlert :size="14" /></span>
-          </div>
-          <strong>{{ postureStats.highFindings }} <small>项</small></strong>
-          <p>共 {{ postureStats.totalFindings }} 项风险 · 涉及 {{ postureStats.riskyAgents }} 个应用</p>
-        </button>
-
-        <div class="kpi-card" :class="postureStats.actionableFixes > 0 ? 'tone-clean' : 'tone-neutral'">
-          <div class="kpi-head-row">
+        <div class="command-hero-tiles">
+          <button
+            type="button"
+            class="hero-metric-tile interactive"
+            :class="{ active: activeGroup === 'risky', danger: postureStats.highFindings > 0 }"
+            title="点击筛选存在风险的应用"
+            @click="activeGroup = activeGroup === 'risky' ? 'all' : 'risky'"
+          >
+            <span>高危待办</span>
+            <strong>{{ postureStats.highFindings }}</strong>
+          </button>
+          <div class="hero-metric-tile" :class="{ clean: postureStats.actionableFixes > 0 }">
             <span>可自动修复</span>
-            <span class="kpi-icon-chip"><Wrench :size="14" /></span>
+            <strong>{{ postureStats.actionableFixes }}</strong>
           </div>
-          <strong>{{ postureStats.actionableFixes }} <small>项</small></strong>
-          <p>{{ postureStats.actionableFixes > 0 ? '支持预览 Diff、自动备份与撤回' : '扫描出可修复项后将在此汇总' }}</p>
+          <div class="hero-metric-tile">
+            <span>已覆盖</span>
+            <strong>{{ postureStats.scanned }}<small>/{{ targets.length }}</small></strong>
+          </div>
         </div>
-      </div>
+      </section>
 
       <section class="discovery-results-panel" aria-label="智能体发现结果">
         <div v-if="targets.length > 1 || activeGroup !== 'all'" class="discovery-toolbar">
@@ -344,11 +366,11 @@ const visibleGroupChips = computed(() => {
               应用 <ArrowUpDown :size="12" />
             </button>
             <button type="button" class="sort-header-btn" :class="{ active: sortField === 'risk' }" @click="toggleSort('risk')">
-              评分 <ArrowUpDown :size="12" />
+              安全评分 <ArrowUpDown :size="12" />
             </button>
             <span>风险分布</span>
             <button type="button" class="sort-header-btn" :class="{ active: sortField === 'files' }" @click="toggleSort('files')">
-              范围与耗时 <ArrowUpDown :size="12" />
+              已检文件 <ArrowUpDown :size="12" />
             </button>
             <span class="align-right">操作</span>
           </div>
@@ -395,7 +417,7 @@ const visibleGroupChips = computed(() => {
 
             <span class="mono-cell">
               <template v-if="resultsByTarget[target.id]">
-                {{ resultsByTarget[target.id]!.filesScanned }} 文件 · {{ resultsByTarget[target.id]!.durationMs }}ms
+                {{ resultsByTarget[target.id]!.filesScanned.toLocaleString() }} 文件
               </template>
               <template v-else>—</template>
             </span>
@@ -403,12 +425,13 @@ const visibleGroupChips = computed(() => {
             <span class="row-actions-group" @click.stop>
               <template v-if="resultsByTarget[target.id]">
                 <button
-                  :class="(effectiveForTarget(target.id)?.high ?? 0) > 0 ? 'primary-action compact-action' : 'row-action'"
+                  class="row-outline-action"
+                  :class="{ risky: (effectiveForTarget(target.id)?.high ?? 0) > 0 }"
                   type="button"
                   @click="emit('view-report', target.id)"
                 >
                   {{ (effectiveForTarget(target.id)?.total ?? 0) > 0 ? '查看风险' : '查看报告' }}
-                  <ChevronRight :size="13" />
+                  <ArrowRight :size="13" />
                 </button>
                 <button
                   class="icon-ghost-btn"
@@ -434,95 +457,5 @@ const visibleGroupChips = computed(() => {
         </div>
       </section>
     </template>
-
-    <!-- Scan Settings Modal -->
-    <div
-      v-if="configOpen"
-      class="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="扫描设置"
-      @click.self="emit('close-config')"
-    >
-      <div class="modal-card wide">
-        <div class="modal-head">
-          <h2>高级扫描设置</h2>
-          <button type="button" class="icon-ghost-btn" aria-label="关闭" @click="emit('close-config')"><X :size="16" /></button>
-        </div>
-        <p class="modal-summary">基础安全检测默认全部开启且完全离线运行；以下高级项默认关闭，按需开启后对后续扫描生效。</p>
-
-        <div class="side-option-list">
-          <label class="option-card">
-            <Globe :size="18" />
-            <div>
-              <b>第三方依赖漏洞查询（需联网）</b>
-              <span>通过 OSV.dev 核对依赖包是否存在已知公开漏洞，结果本地缓存 24 小时</span>
-            </div>
-            <input
-              type="checkbox"
-              :checked="options.enableOsvSupplyChain"
-              :disabled="busy"
-              @change="emit('update-option', 'enableOsvSupplyChain', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-          <label class="option-card">
-            <Cpu :size="18" />
-            <div>
-              <b>本地 Ollama 语义复核</b>
-              <span>仅连接本机 127.0.0.1:11434，对疑似提示词注入告警进行脱敏复查以减少误报</span>
-            </div>
-            <input
-              type="checkbox"
-              :checked="options.enableOllamaReview"
-              :disabled="busy"
-              @change="emit('update-option', 'enableOllamaReview', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-          <label class="option-card">
-            <Database :size="18" />
-            <div>
-              <b>近期会话记录抽样检查</b>
-              <span>按需抽样检查本地会话历史中的敏感信息泄露风险（最多 200 个文件，结果自动脱敏）</span>
-            </div>
-            <input
-              type="checkbox"
-              :checked="options.includeSessionContext"
-              :disabled="busy"
-              @change="emit('update-option', 'includeSessionContext', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-          <label class="option-card">
-            <Network :size="18" />
-            <div>
-              <b>MCP 实际加载状态核验</b>
-              <span>通过只读命令核对应用实际加载的 MCP 服务清单，不会启动任何第三方服务</span>
-            </div>
-            <input
-              type="checkbox"
-              :checked="options.probeLiveMcpState"
-              :disabled="busy"
-              @change="emit('update-option', 'probeLiveMcpState', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-          <label class="option-card">
-            <FolderCog :size="18" />
-            <div>
-              <b>已安装插件源码深度检查</b>
-              <span>抽样扫描本地插件目录中的代码文件（最多 300 个），识别窃取凭据或异常执行行为</span>
-            </div>
-            <input
-              type="checkbox"
-              :checked="options.includeInstalledExtensions"
-              :disabled="busy"
-              @change="emit('update-option', 'includeInstalledExtensions', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-        </div>
-
-        <div class="modal-actions">
-          <button type="button" class="primary-action" @click="emit('close-config')">保存设置</button>
-        </div>
-      </div>
-    </div>
   </section>
 </template>

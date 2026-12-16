@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { Tokenizer } from '@huggingface/tokenizers';
@@ -105,6 +105,32 @@ const findModelDirectory = (): string | undefined => {
   }
   return undefined;
 };
+
+export function inspectOnnxModelStatus(): {
+  available: boolean;
+  modelName: string;
+  modelBytes: number;
+} {
+  const dir = findModelDirectory();
+  if (!dir) {
+    return {
+      available: false,
+      modelName: ONNX_MODEL_LABEL,
+      modelBytes: 0,
+    };
+  }
+  let modelBytes = 0;
+  try {
+    modelBytes = statSync(path.join(dir, 'model.onnx')).size;
+  } catch {
+    modelBytes = 0;
+  }
+  return {
+    available: modelBytes > 0,
+    modelName: ONNX_MODEL_LABEL,
+    modelBytes,
+  };
+}
 
 const loadOrtModule = (): OrtModuleLike | null => {
   const bases = [

@@ -136,7 +136,7 @@ const handleConfirm = (): void => {
               >
                 <ChevronDown v-if="expandedIds.has(item.findingId)" :size="13" />
                 <ChevronRight v-else :size="13" />
-                Diff
+                查看改动
               </button>
             </div>
             <div v-if="expandedIds.has(item.findingId) && item.diffLines?.length" class="wizard-inline-preview">
@@ -195,7 +195,7 @@ const handleConfirm = (): void => {
               >
                 <ChevronDown v-if="expandedIds.has(item.findingId)" :size="13" />
                 <ChevronRight v-else :size="13" />
-                {{ item.quarantineInfo ? '范围' : 'Diff' }}
+                {{ item.quarantineInfo ? '范围' : '查看改动' }}
               </button>
             </div>
 

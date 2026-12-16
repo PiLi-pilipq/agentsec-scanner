@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -67,16 +67,30 @@ interface PendingFileWrite {
   updatedAt: number;
 }
 
+const measureSqliteBytes = (dbPath: string): number => {
+  let total = 0;
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      total += statSync(`${dbPath}${suffix}`).size;
+    } catch {
+      // Sidecar WAL/SHM files may not exist yet.
+    }
+  }
+  return total;
+};
+
 export class ScanCacheStore {
   private readonly db: DatabaseSync;
+  private readonly dbPath: string;
   private readonly selectFileStmt;
   private readonly upsertFileStmt;
   private readonly selectDeepStmt;
   private readonly upsertDeepStmt;
   private readonly pendingFileWrites: PendingFileWrite[] = [];
 
-  private constructor(db: DatabaseSync) {
+  private constructor(db: DatabaseSync, dbPath: string) {
     this.db = db;
+    this.dbPath = dbPath;
     this.selectFileStmt = db.prepare(
       'SELECT mtime_ms, size, payload_json FROM file_analysis_cache WHERE cache_key = ?',
     );
@@ -127,7 +141,7 @@ export class ScanCacheStore {
           updated_at INTEGER NOT NULL
         );
       `);
-      return new ScanCacheStore(db);
+      return new ScanCacheStore(db, dbPath);
     } catch {
       return null;
     }
@@ -221,6 +235,43 @@ export class ScanCacheStore {
     }
   }
 
+  public getStats(): { fileCount: number; deepCount: number; bytes: number } {
+    this.flushFiles();
+    try {
+      const fileRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM file_analysis_cache').get() as { cnt: number } | undefined;
+      const deepRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM deep_target_cache').get() as { cnt: number } | undefined;
+      return {
+        fileCount: Number(fileRow?.cnt ?? 0),
+        deepCount: Number(deepRow?.cnt ?? 0),
+        bytes: measureSqliteBytes(this.dbPath),
+      };
+    } catch {
+      return { fileCount: 0, deepCount: 0, bytes: measureSqliteBytes(this.dbPath) };
+    }
+  }
+
+  public clearAll(): { clearedFiles: number; clearedDeep: number; freedBytes: number } {
+    const before = this.getStats();
+    this.pendingFileWrites.length = 0;
+    try {
+      this.db.exec('DELETE FROM file_analysis_cache; DELETE FROM deep_target_cache;');
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        this.db.exec('VACUUM;');
+      } catch {
+        // Ignore checkpoint/vacuum contention if another thread holds a reader briefly.
+      }
+    } catch {
+      // Ignore cache clear failure.
+    }
+    const afterBytes = measureSqliteBytes(this.dbPath);
+    return {
+      clearedFiles: before.fileCount,
+      clearedDeep: before.deepCount,
+      freedBytes: Math.max(0, before.bytes - afterBytes),
+    };
+  }
+
   public close(): void {
     this.flushFiles();
     try {
@@ -252,4 +303,16 @@ export function closeSharedScanCache(): void {
     sharedCache = null;
     sharedCacheDir = '';
   }
+}
+
+export function getScanCacheStats(dataDirectory: string | undefined): { fileCount: number; deepCount: number; bytes: number } {
+  const store = getSharedScanCache(dataDirectory);
+  if (!store) return { fileCount: 0, deepCount: 0, bytes: 0 };
+  return store.getStats();
+}
+
+export function clearScanCacheStore(dataDirectory: string | undefined): { clearedFiles: number; clearedDeep: number; freedBytes: number } {
+  const store = getSharedScanCache(dataDirectory);
+  if (!store) return { clearedFiles: 0, clearedDeep: 0, freedBytes: 0 };
+  return store.clearAll();
 }

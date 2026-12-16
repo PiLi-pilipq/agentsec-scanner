@@ -1,13 +1,18 @@
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 
 import type {
   BatchRemediationPreview,
+  EngineDiagnostics,
   FindingPreview,
   McpDisablePreview,
+  OllamaProbeResult,
   QuarantineItem,
   RemediationPreview,
   RemediationTransaction,
+  ReportExportFormat,
+  RuleCatalogItem,
   ScanOptions,
+  ScanProfileMode,
   ScanProgressEvent,
   ScanResult,
   TargetSummary,
@@ -17,9 +22,24 @@ import type {
 import { demoBridge } from '../demo-bridge';
 import { computeSecurityScore, summarizeEffectiveRisks } from '../utils/score';
 
-export type AppView = 'discovery' | 'scanning' | 'results' | 'history';
+export type AppView = 'discovery' | 'scanning' | 'results' | 'history' | 'settings';
 export type HistoryTab = 'quarantine' | 'trust' | 'remediations' | 'scans';
-export type ThemeMode = 'dark' | 'light';
+export type SettingsSection = 'general' | 'engine' | 'rules' | 'storage' | 'about';
+export type ThemeMode = 'light' | 'dark' | 'system';
+export type ResolvedTheme = 'light' | 'dark';
+export type UiDensity = 'comfortable' | 'compact';
+export type BatchConcurrencyMode = 'auto' | 'eco' | 'fast';
+
+export interface UiPreferences {
+  density: UiDensity;
+  autoDiscoverOnLaunch: boolean;
+  autoExpandPreview: boolean;
+  hideLowByDefault: boolean;
+  rememberScanOptions: boolean;
+  batchConcurrency: BatchConcurrencyMode;
+  reportFormat: ReportExportFormat;
+  redactExportPaths: boolean;
+}
 
 export interface FixClosureFeedback {
   transactionId: string;
@@ -50,15 +70,140 @@ export interface BatchScanState {
 const MIN_SINGLE_SCAN_VISUAL_MS = 650;
 const THEME_STORAGE_KEY = 'agentsec:theme';
 const SUPPRESSED_STORAGE_KEY = 'agentsec:suppressed-findings';
+const UI_PREFS_STORAGE_KEY = 'agentsec:ui-prefs';
+const SCAN_OPTIONS_STORAGE_KEY = 'agentsec:scan-options';
+const DEFAULT_OLLAMA_URL = 'http://127.0.0.1:11434';
+
+const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+const DEFAULT_UI_PREFS: UiPreferences = {
+  density: 'comfortable',
+  autoDiscoverOnLaunch: false,
+  autoExpandPreview: true,
+  hideLowByDefault: false,
+  rememberScanOptions: true,
+  batchConcurrency: 'auto',
+  reportFormat: 'html',
+  redactExportPaths: true,
+};
+
+const loadUiPrefs = (): UiPreferences => {
+  try {
+    const raw = window.localStorage.getItem(UI_PREFS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_UI_PREFS };
+    const parsed = JSON.parse(raw) as Partial<UiPreferences>;
+    return {
+      density: parsed.density === 'compact' ? 'compact' : 'comfortable',
+      autoDiscoverOnLaunch: parsed.autoDiscoverOnLaunch === true,
+      autoExpandPreview: parsed.autoExpandPreview !== false,
+      hideLowByDefault: parsed.hideLowByDefault === true,
+      rememberScanOptions: parsed.rememberScanOptions !== false,
+      batchConcurrency: parsed.batchConcurrency === 'eco' || parsed.batchConcurrency === 'fast'
+        ? parsed.batchConcurrency
+        : 'auto',
+      reportFormat: parsed.reportFormat === 'markdown' || parsed.reportFormat === 'sarif' || parsed.reportFormat === 'json'
+        ? parsed.reportFormat
+        : 'html',
+      redactExportPaths: parsed.redactExportPaths !== false,
+    };
+  } catch {
+    return { ...DEFAULT_UI_PREFS };
+  }
+};
+
+export interface EditableScanOptions {
+  scanProfile: ScanProfileMode;
+  maxFileBytes: number;
+  excludedPaths: string[];
+  excludedTargetIds: string[];
+  disabledRuleIds: string[];
+  enableOsvSupplyChain: boolean;
+  enableOllamaReview: boolean;
+  ollamaBaseUrl: string;
+  ollamaModel: string;
+  includeSessionContext: boolean;
+  probeLiveMcpState: boolean;
+  includeInstalledExtensions: boolean;
+}
+
+const DEFAULT_SCAN_OPTIONS: EditableScanOptions = {
+  scanProfile: 'standard',
+  maxFileBytes: DEFAULT_MAX_FILE_BYTES,
+  excludedPaths: [],
+  excludedTargetIds: [],
+  disabledRuleIds: [],
+  enableOsvSupplyChain: false,
+  enableOllamaReview: false,
+  ollamaBaseUrl: DEFAULT_OLLAMA_URL,
+  ollamaModel: '',
+  includeSessionContext: false,
+  probeLiveMcpState: false,
+  includeInstalledExtensions: false,
+};
+
+const sanitizeStringArray = (value: unknown, max: number): string[] => {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= max) break;
+  }
+  return out;
+};
+
+const loadScanOptions = (remember: boolean): EditableScanOptions => {
+  if (!remember) return { ...DEFAULT_SCAN_OPTIONS, excludedPaths: [], excludedTargetIds: [], disabledRuleIds: [] };
+  try {
+    const raw = window.localStorage.getItem(SCAN_OPTIONS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SCAN_OPTIONS, excludedPaths: [], excludedTargetIds: [], disabledRuleIds: [] };
+    const parsed = JSON.parse(raw) as Partial<EditableScanOptions>;
+    const maxBytes = typeof parsed.maxFileBytes === 'number'
+      && [512 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024].includes(parsed.maxFileBytes)
+      ? parsed.maxFileBytes
+      : DEFAULT_MAX_FILE_BYTES;
+    return {
+      scanProfile: parsed.scanProfile === 'quick' || parsed.scanProfile === 'deep' ? parsed.scanProfile : 'standard',
+      maxFileBytes: maxBytes,
+      excludedPaths: sanitizeStringArray(parsed.excludedPaths, 200),
+      excludedTargetIds: sanitizeStringArray(parsed.excludedTargetIds, 200),
+      disabledRuleIds: sanitizeStringArray(parsed.disabledRuleIds, 500),
+      enableOsvSupplyChain: parsed.enableOsvSupplyChain === true,
+      enableOllamaReview: parsed.enableOllamaReview === true,
+      ollamaBaseUrl: typeof parsed.ollamaBaseUrl === 'string' && parsed.ollamaBaseUrl.trim()
+        ? parsed.ollamaBaseUrl.trim()
+        : DEFAULT_OLLAMA_URL,
+      ollamaModel: typeof parsed.ollamaModel === 'string' ? parsed.ollamaModel.trim() : '',
+      includeSessionContext: parsed.includeSessionContext === true,
+      probeLiveMcpState: parsed.probeLiveMcpState === true,
+      includeInstalledExtensions: parsed.includeInstalledExtensions === true,
+    };
+  } catch {
+    return { ...DEFAULT_SCAN_OPTIONS, excludedPaths: [], excludedTargetIds: [], disabledRuleIds: [] };
+  }
+};
 
 const loadInitialTheme = (): ThemeMode => {
   try {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'light' || saved === 'dark') return saved;
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
   } catch {
     // Ignore storage errors in restricted environments.
   }
-  return 'dark';
+  return 'light';
+};
+
+const detectSystemDark = (): boolean => {
+  try {
+    return typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  } catch {
+    return false;
+  }
 };
 
 const loadSuppressedIds = (): string[] => {
@@ -76,25 +221,25 @@ export function useScanner() {
   const bridge = window.agentsec ?? demoBridge;
   const view = ref<AppView>('discovery');
   const theme = ref<ThemeMode>(loadInitialTheme());
+  const systemDark = ref<boolean>(detectSystemDark());
+  const resolvedTheme = computed<ResolvedTheme>(() =>
+    theme.value === 'system' ? (systemDark.value ? 'dark' : 'light') : theme.value,
+  );
   const suppressedIds = ref<string[]>(loadSuppressedIds());
   const targets = ref<TargetSummary[]>([]);
   const selectedTargetId = ref('');
   const discoveryCompleted = ref(false);
   const scanResult = ref<ScanResult>();
   const resultsByTarget = reactive<Record<string, ScanResult>>({});
-  const scanOptions = reactive<{
-    enableOsvSupplyChain: boolean;
-    enableOllamaReview: boolean;
-    includeSessionContext: boolean;
-    probeLiveMcpState: boolean;
-    includeInstalledExtensions: boolean;
-  }>({
-    enableOsvSupplyChain: false,
-    enableOllamaReview: false,
-    includeSessionContext: false,
-    probeLiveMcpState: false,
-    includeInstalledExtensions: false,
-  });
+  const initialPrefs = loadUiPrefs();
+  const uiPrefs = reactive<UiPreferences>(initialPrefs);
+  const scanOptions = reactive<EditableScanOptions>(loadScanOptions(initialPrefs.rememberScanOptions));
+  const settingsSection = ref<SettingsSection>('general');
+  const diagnostics = ref<EngineDiagnostics | null>(null);
+  const diagnosticsLoading = ref(false);
+  const ruleCatalog = ref<RuleCatalogItem[]>([]);
+  const ollamaProbe = ref<OllamaProbeResult | null>(null);
+  const ollamaProbing = ref(false);
   const batchState = reactive<BatchScanState>({
     active: false,
     currentIndex: 0,
@@ -120,6 +265,8 @@ export function useScanner() {
   let noticeTimer: number | undefined;
   let batchCancelled = false;
   let unsubscribe: (() => void) | undefined;
+  let mediaQuery: MediaQueryList | undefined;
+  let handleSystemThemeChange: ((event: MediaQueryListEvent) => void) | undefined;
 
   const showNotice = (message: string): void => {
     notice.value = message;
@@ -243,12 +390,191 @@ export function useScanner() {
     view.value = 'results';
   };
 
+  const loadDiagnostics = async (): Promise<void> => {
+    if (!bridge.getDiagnostics) return;
+    diagnosticsLoading.value = true;
+    try {
+      diagnostics.value = await bridge.getDiagnostics();
+    } catch (reason) {
+      error.value = toMessage(reason);
+    } finally {
+      diagnosticsLoading.value = false;
+    }
+  };
+
+  const loadRuleCatalog = async (): Promise<void> => {
+    if (!bridge.listRules || ruleCatalog.value.length > 0) return;
+    try {
+      ruleCatalog.value = await bridge.listRules();
+    } catch {
+      // Keep non-blocking if worker is busy.
+    }
+  };
+
+  const showSettings = (section?: SettingsSection): void => {
+    if (section) settingsSection.value = section;
+    view.value = 'settings';
+    void loadDiagnostics();
+    void loadRuleCatalog();
+  };
+
   const openScanConfig = (): void => {
-    scanConfigOpen.value = true;
+    showSettings('engine');
   };
 
   const closeScanConfig = (): void => {
     scanConfigOpen.value = false;
+  };
+
+  const applyScanProfile = (profile: ScanProfileMode): void => {
+    scanOptions.scanProfile = profile;
+    if (profile === 'deep') {
+      scanOptions.probeLiveMcpState = true;
+      scanOptions.includeInstalledExtensions = true;
+    } else if (profile === 'quick') {
+      scanOptions.probeLiveMcpState = false;
+      scanOptions.includeInstalledExtensions = false;
+      scanOptions.includeSessionContext = false;
+    }
+  };
+
+  const addExclusionPath = (rawPattern: string): void => {
+    const cleaned = rawPattern.trim();
+    if (!cleaned) return;
+    if (scanOptions.excludedPaths.includes(cleaned)) {
+      showNotice(`排除项「${cleaned}」已在列表中。`);
+      return;
+    }
+    scanOptions.excludedPaths = [...scanOptions.excludedPaths, cleaned];
+    showNotice(`已加入扫描排除项：${cleaned}`);
+  };
+
+  const removeExclusionPath = (pattern: string): void => {
+    scanOptions.excludedPaths = scanOptions.excludedPaths.filter((item) => item !== pattern);
+  };
+
+  const pickExclusionDirectory = async (): Promise<void> => {
+    if (!bridge.chooseExclusionDirectory) return;
+    error.value = '';
+    try {
+      const chosen = await bridge.chooseExclusionDirectory();
+      if (chosen) addExclusionPath(chosen);
+    } catch (reason) {
+      error.value = toMessage(reason);
+    }
+  };
+
+  const toggleExcludedTarget = (targetId: string): void => {
+    if (scanOptions.excludedTargetIds.includes(targetId)) {
+      scanOptions.excludedTargetIds = scanOptions.excludedTargetIds.filter((id) => id !== targetId);
+    } else {
+      scanOptions.excludedTargetIds = [...scanOptions.excludedTargetIds, targetId];
+    }
+  };
+
+  const toggleRuleDisabled = (ruleId: string): void => {
+    if (scanOptions.disabledRuleIds.includes(ruleId)) {
+      scanOptions.disabledRuleIds = scanOptions.disabledRuleIds.filter((id) => id !== ruleId);
+    } else {
+      scanOptions.disabledRuleIds = [...scanOptions.disabledRuleIds, ruleId];
+    }
+  };
+
+  const resetAllRules = (): void => {
+    scanOptions.disabledRuleIds = [];
+    showNotice('已恢复启用全部内置安全规则。');
+  };
+
+  const buildScanOptionsPayload = (): ScanOptions => {
+    const trimmedUrl = scanOptions.ollamaBaseUrl.trim();
+    const trimmedModel = scanOptions.ollamaModel.trim();
+    return {
+      scanProfile: scanOptions.scanProfile,
+      maxFileBytes: scanOptions.maxFileBytes,
+      ...(scanOptions.excludedPaths.length > 0 ? { excludedPaths: [...scanOptions.excludedPaths] } : {}),
+      ...(scanOptions.disabledRuleIds.length > 0 ? { disabledRuleIds: [...scanOptions.disabledRuleIds] } : {}),
+      enableOsvSupplyChain: scanOptions.enableOsvSupplyChain,
+      enableOllamaReview: scanOptions.enableOllamaReview,
+      ...(trimmedUrl ? { ollamaBaseUrl: trimmedUrl } : {}),
+      ...(trimmedModel ? { ollamaModel: trimmedModel } : {}),
+      includeSessionContext: scanOptions.includeSessionContext,
+      probeLiveMcpState: scanOptions.probeLiveMcpState,
+      includeInstalledExtensions: scanOptions.includeInstalledExtensions,
+    };
+  };
+
+  const resetScanOptionsToOffline = (): void => {
+    scanOptions.scanProfile = 'standard';
+    scanOptions.maxFileBytes = DEFAULT_MAX_FILE_BYTES;
+    scanOptions.enableOsvSupplyChain = false;
+    scanOptions.enableOllamaReview = false;
+    scanOptions.includeSessionContext = false;
+    scanOptions.probeLiveMcpState = false;
+    scanOptions.includeInstalledExtensions = false;
+    showNotice('已恢复默认纯离线标准扫描策略。');
+  };
+
+  const probeOllama = async (): Promise<void> => {
+    if (!bridge.probeOllama) return;
+    ollamaProbing.value = true;
+    error.value = '';
+    try {
+      const result = await bridge.probeOllama(scanOptions.ollamaBaseUrl.trim() || DEFAULT_OLLAMA_URL);
+      ollamaProbe.value = result;
+      if (result.reachable && result.models.length > 0) {
+        if (!scanOptions.ollamaModel || !result.models.includes(scanOptions.ollamaModel)) {
+          scanOptions.ollamaModel = result.selectedModel ?? result.models[0] ?? '';
+        }
+        showNotice(`已连接本机 Ollama，检测到 ${result.models.length} 个可用模型。`);
+      } else if (result.error) {
+        error.value = result.error;
+      }
+    } catch (reason) {
+      error.value = toMessage(reason);
+    } finally {
+      ollamaProbing.value = false;
+    }
+  };
+
+  const clearScanCache = async (): Promise<void> => {
+    if (!bridge.clearScanCache || busy.value) return;
+    busy.value = true;
+    error.value = '';
+    try {
+      const outcome = await bridge.clearScanCache();
+      await loadDiagnostics();
+      const freedKb = Math.max(0, Math.round(outcome.freedBytes / 1024));
+      showNotice(
+        outcome.clearedFiles > 0 || outcome.clearedDeep > 0
+          ? `已清理 ${outcome.clearedFiles.toLocaleString()} 条文件缓存（释放约 ${freedKb} KB），下次扫描将执行全量复检。`
+          : '当前增量扫描缓存为空，无需清理。',
+      );
+    } catch (reason) {
+      error.value = toMessage(reason);
+    } finally {
+      busy.value = false;
+    }
+  };
+
+  const openDataDirectory = async (): Promise<void> => {
+    if (!bridge.openDataDirectory) return;
+    error.value = '';
+    try {
+      await bridge.openDataDirectory();
+    } catch (reason) {
+      error.value = toMessage(reason);
+    }
+  };
+
+  const clearAllSuppressedFindings = (): void => {
+    const prevCount = suppressedIds.value.length;
+    suppressedIds.value = [];
+    try {
+      window.localStorage.removeItem(SUPPRESSED_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors.
+    }
+    showNotice(prevCount > 0 ? `已恢复全部 ${prevCount} 条临时隐藏告警。` : '当前没有临时隐藏项。');
   };
 
   const startScan = async (overrideTargetId?: string): Promise<void> => {
@@ -265,13 +591,7 @@ export function useScanner() {
     progress.value = { type: 'scan-progress', scanId: '', phase: 'discovering', percent: 4, message: '正在初始化本地安全扫描' };
     view.value = 'scanning';
     try {
-      const result = await bridge.startScan(activeId, {
-        enableOsvSupplyChain: scanOptions.enableOsvSupplyChain,
-        enableOllamaReview: scanOptions.enableOllamaReview,
-        includeSessionContext: scanOptions.includeSessionContext,
-        probeLiveMcpState: scanOptions.probeLiveMcpState,
-        includeInstalledExtensions: scanOptions.includeInstalledExtensions,
-      });
+      const result = await bridge.startScan(activeId, buildScanOptionsPayload());
       const elapsed = Date.now() - startedAt;
       if (elapsed < MIN_SINGLE_SCAN_VISUAL_MS) {
         progress.value = { type: 'scan-progress', scanId: result.id, phase: 'finalizing', percent: 100, message: '安全检测已完成，正在生成报告' };
@@ -331,13 +651,7 @@ export function useScanner() {
       .sort((a, b) => b.weight - a.weight);
 
     let nextWorkCursor = 0;
-    const scanOptsSnapshot: ScanOptions = {
-      enableOsvSupplyChain: scanOptions.enableOsvSupplyChain,
-      enableOllamaReview: scanOptions.enableOllamaReview,
-      includeSessionContext: scanOptions.includeSessionContext,
-      probeLiveMcpState: scanOptions.probeLiveMcpState,
-      includeInstalledExtensions: scanOptions.includeInstalledExtensions,
-    };
+    const scanOptsSnapshot: ScanOptions = buildScanOptionsPayload();
 
     const refreshBatchProgress = (): void => {
       const runningNames = batchState.items
@@ -345,7 +659,7 @@ export function useScanner() {
         .map((i) => i.targetName);
       batchState.currentIndex = Math.min(targetList.length, scannedTargets + (runningNames.length > 0 ? 1 : 0));
       batchState.currentTargetName = runningNames.length > 1
-        ? `${runningNames[0]} 等 ${runningNames.length} 个并行`
+        ? `${runningNames[0]} 等 ${runningNames.length} 个应用`
         : (runningNames[0] ?? batchState.currentTargetName);
       const basePct = (scannedTargets / Math.max(targetList.length, 1)) * 100;
       let activeSlice = 0;
@@ -360,7 +674,7 @@ export function useScanner() {
         ...progress.value,
         percent: scannedTargets >= targetList.length ? 100 : nextPercent,
         message: runningNames.length > 0
-          ? `多核并行扫描 (${scannedTargets}/${targetList.length} 完成)：${runningNames.slice(0, 3).join('、')}`
+          ? `正在扫描 (${scannedTargets}/${targetList.length})：${runningNames.slice(0, 3).join('、')}`
           : `已完成 ${scannedTargets}/${targetList.length} 个应用扫描`,
       };
     };
@@ -399,7 +713,12 @@ export function useScanner() {
     };
 
     try {
-      const concurrency = Math.min(BATCH_SCAN_CONCURRENCY, orderedWork.length);
+      const configuredLimit = uiPrefs.batchConcurrency === 'eco'
+        ? 2
+        : uiPrefs.batchConcurrency === 'fast'
+          ? 6
+          : Math.min(BATCH_SCAN_CONCURRENCY, Math.max(2, Math.floor((navigator.hardwareConcurrency || 8) / 2)));
+      const concurrency = Math.min(configuredLimit, orderedWork.length);
       await Promise.all(Array.from({ length: concurrency }, () => workerLoop()));
       if (firstError !== null) throw firstError;
       if (!batchCancelled) {
@@ -418,10 +737,23 @@ export function useScanner() {
     }
   };
 
-  const scanAllTargets = async (): Promise<void> => runBatchScan(targets.value, '全部扫描');
+  const scanAllTargets = async (): Promise<void> => {
+    const excluded = new Set(scanOptions.excludedTargetIds);
+    const eligible = targets.value.filter((t) => !excluded.has(t.id));
+    if (eligible.length === 0) {
+      showNotice('所有已识别应用均在排除列表中，请在「设置 → 排除与规则」调整后再扫描。');
+      return;
+    }
+    await runBatchScan(eligible, '全部扫描');
+  };
 
   const scanUnscannedTargets = async (): Promise<void> => {
-    const unscanned = targets.value.filter((t) => !resultsByTarget[t.id]);
+    const excluded = new Set(scanOptions.excludedTargetIds);
+    const unscanned = targets.value.filter((t) => !resultsByTarget[t.id] && !excluded.has(t.id));
+    if (unscanned.length === 0) {
+      showNotice('没有需要扫描的未检应用。');
+      return;
+    }
     await runBatchScan(unscanned, '未检项扫描');
   };
 
@@ -429,8 +761,20 @@ export function useScanner() {
     if (!scanResult.value) return;
     error.value = '';
     try {
-      const outcome = await bridge.exportSarif(scanResult.value.id);
-      if (outcome.exported) showNotice('已导出 SARIF 2.1.0 标准扫描报告。');
+      const format = uiPrefs.reportFormat;
+      const redactPaths = uiPrefs.redactExportPaths;
+      const outcome = bridge.exportReport
+        ? await bridge.exportReport(scanResult.value.id, { format, redactPaths })
+        : await bridge.exportSarif(scanResult.value.id);
+      if (outcome.exported) {
+        const formatLabel: Record<ReportExportFormat, string> = {
+          html: 'HTML 可视化',
+          markdown: 'Markdown 摘要',
+          sarif: 'SARIF 2.1.0',
+          json: 'JSON 结构化',
+        };
+        showNotice(`已导出 ${formatLabel[format]} 安全报告${redactPaths ? '（已自动脱敏本机路径）' : ''}。`);
+      }
     } catch (reason) {
       error.value = toMessage(reason);
     }
@@ -642,7 +986,7 @@ export function useScanner() {
     error.value = '';
     try {
       await bridge.revealFindingInFolder(scanResult.value.id, findingId);
-      showNotice('已在系统文件管理器中定位该文档。');
+      showNotice('已在文件夹中打开所在位置。');
     } catch (reason) {
       error.value = toMessage(reason);
     }
@@ -788,17 +1132,25 @@ export function useScanner() {
   };
 
   const applyThemeToDom = (mode: ThemeMode): void => {
-    document.documentElement.dataset.theme = mode;
+    const effective: ResolvedTheme = mode === 'system' ? (systemDark.value ? 'dark' : 'light') : mode;
+    document.documentElement.dataset.theme = effective;
+    document.documentElement.dataset.themePref = mode;
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, mode);
     } catch {
       // Ignore storage failure.
     }
+    void bridge.setWindowTheme?.(mode).catch(() => undefined);
+  };
+
+  const setTheme = (mode: ThemeMode): void => {
+    theme.value = mode;
+    applyThemeToDom(mode);
   };
 
   const toggleTheme = (): void => {
-    theme.value = theme.value === 'dark' ? 'light' : 'dark';
-    applyThemeToDom(theme.value);
+    const next: ThemeMode = theme.value === 'light' ? 'dark' : theme.value === 'dark' ? 'system' : 'light';
+    setTheme(next);
   };
 
   const toggleSuppressFinding = (findingId: string): void => {
@@ -813,11 +1165,61 @@ export function useScanner() {
     } catch {
       // Ignore storage failure.
     }
-    showNotice(exists ? '已恢复对该风险项的关注。' : '已将该项标记为当前智能体临时隐藏（可随时恢复）。');
+    showNotice(exists ? '已取消隐藏，恢复显示该风险项。' : '已将该项标记为当前智能体临时隐藏（可随时恢复）。');
   };
 
+  const applyDensityToDom = (density: UiDensity): void => {
+    document.documentElement.dataset.density = density;
+  };
+
+  watch(
+    () => ({ ...uiPrefs }),
+    (next) => {
+      applyDensityToDom(next.density);
+      try {
+        window.localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(next));
+        if (!next.rememberScanOptions) {
+          window.localStorage.removeItem(SCAN_OPTIONS_STORAGE_KEY);
+        } else {
+          window.localStorage.setItem(SCAN_OPTIONS_STORAGE_KEY, JSON.stringify({ ...scanOptions }));
+        }
+      } catch {
+        // Ignore storage failure.
+      }
+    },
+    { deep: true },
+  );
+
+  watch(
+    () => ({ ...scanOptions }),
+    (next) => {
+      if (!uiPrefs.rememberScanOptions) return;
+      try {
+        window.localStorage.setItem(SCAN_OPTIONS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage failure.
+      }
+    },
+    { deep: true },
+  );
+
   onMounted(() => {
+    applyDensityToDom(uiPrefs.density);
+    if (typeof window.matchMedia === 'function') {
+      mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+      systemDark.value = mediaQuery.matches;
+      handleSystemThemeChange = (event: MediaQueryListEvent): void => {
+        systemDark.value = event.matches;
+        if (theme.value === 'system') {
+          document.documentElement.dataset.theme = event.matches ? 'dark' : 'light';
+        }
+      };
+      mediaQuery.addEventListener?.('change', handleSystemThemeChange);
+    }
     applyThemeToDom(theme.value);
+    if (uiPrefs.autoDiscoverOnLaunch && !discoveryCompleted.value && !busy.value) {
+      void discoverAgents();
+    }
     unsubscribe = bridge.onEvent((event) => {
       if (event.type === 'scan-progress') {
         if (batchState.active) {
@@ -842,12 +1244,16 @@ export function useScanner() {
   });
   onBeforeUnmount(() => {
     if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
+    if (mediaQuery && handleSystemThemeChange) {
+      mediaQuery.removeEventListener?.('change', handleSystemThemeChange);
+    }
     unsubscribe?.();
   });
 
   return {
     view,
     theme,
+    resolvedTheme,
     suppressedIds,
     targets,
     selectedTargetId,
@@ -856,7 +1262,14 @@ export function useScanner() {
     discoveryCompleted,
     scanResult,
     resultsByTarget,
+    uiPrefs,
     scanOptions,
+    settingsSection,
+    diagnostics,
+    diagnosticsLoading,
+    ruleCatalog,
+    ollamaProbe,
+    ollamaProbing,
     batchState,
     progress,
     history,
@@ -872,14 +1285,30 @@ export function useScanner() {
     busy,
     error,
     notice,
+    setTheme,
     toggleTheme,
     toggleSuppressFinding,
+    clearAllSuppressedFindings,
     discoverAgents,
     chooseTarget,
     showDiscovery,
     showSecurity,
+    showSettings,
     openScanConfig,
     closeScanConfig,
+    applyScanProfile,
+    addExclusionPath,
+    removeExclusionPath,
+    pickExclusionDirectory,
+    toggleExcludedTarget,
+    toggleRuleDisabled,
+    resetAllRules,
+    resetScanOptionsToOffline,
+    loadDiagnostics,
+    loadRuleCatalog,
+    clearScanCache,
+    probeOllama,
+    openDataDirectory,
     startScan,
     scanAllTargets,
     scanUnscannedTargets,

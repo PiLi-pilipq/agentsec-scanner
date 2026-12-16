@@ -12,11 +12,25 @@ export const planIdSchema = idSchema;
 export const transactionIdSchema = idSchema;
 export const trustEntryIdSchema = idSchema;
 export const trustScopeSchema = z.enum(['finding', 'file', 'skill']);
+export const windowThemePreferenceSchema = z.enum(['light', 'dark', 'system']);
+export const scanProfileModeSchema = z.enum(['quick', 'standard', 'deep']);
+export const reportExportFormatSchema = z.enum(['html', 'markdown', 'sarif', 'json']);
+export const reportExportOptionsSchema = z.object({
+  format: reportExportFormatSchema,
+  redactPaths: z.boolean(),
+});
+export const ollamaBaseUrlSchema = z.string().trim().min(1).max(200);
 export const findingIdsSchema = z.array(findingIdSchema).min(1).max(2_000);
 
 export const scanOptionsSchema = z.object({
+  scanProfile: scanProfileModeSchema.optional(),
+  maxFileBytes: z.number().int().min(64 * 1024).max(16 * 1024 * 1024).optional(),
+  excludedPaths: z.array(z.string().trim().min(1).max(260)).max(200).optional(),
+  disabledRuleIds: z.array(z.string().trim().min(1).max(160)).max(500).optional(),
   enableOsvSupplyChain: z.boolean().optional(),
   enableOllamaReview: z.boolean().optional(),
+  ollamaBaseUrl: z.string().trim().max(200).optional(),
+  ollamaModel: z.string().trim().max(120).optional(),
   includeSessionContext: z.boolean().optional(),
   probeLiveMcpState: z.boolean().optional(),
   includeInstalledExtensions: z.boolean().optional(),
@@ -319,6 +333,37 @@ const okAckSchema = z.object({
   ok: z.literal(true),
 });
 
+const engineDiagnosticsSchema = z.object({
+  rulePackVersion: z.string().min(1).max(160),
+  dataDirectory: z.string().max(4_096),
+  cacheFileCount: z.number().int().nonnegative(),
+  cacheDeepCount: z.number().int().nonnegative(),
+  cacheBytes: z.number().int().nonnegative(),
+  deepPluginVerified: z.boolean(),
+  deepPluginId: z.string().max(120).optional(),
+  deepPluginVersion: z.string().max(80).optional(),
+  deepPluginSha256: z.string().max(128).optional(),
+  deepPluginError: z.string().max(1_000).optional(),
+  onnxAvailable: z.boolean(),
+  onnxModelName: z.string().max(160),
+  onnxModelBytes: z.number().int().nonnegative(),
+  treeSitterLanguages: z.array(z.string().max(40)).max(20),
+});
+
+const ollamaProbeResultSchema = z.object({
+  reachable: z.boolean(),
+  baseUrl: z.string().max(240),
+  models: z.array(z.string().max(160)).max(200),
+  selectedModel: z.string().max(160).optional(),
+  error: z.string().max(1_000).optional(),
+});
+
+const clearCacheOutcomeSchema = z.object({
+  clearedFiles: z.number().int().nonnegative(),
+  clearedDeep: z.number().int().nonnegative(),
+  freedBytes: z.number().int().nonnegative(),
+});
+
 const mcpDisablePreviewSchema = z.object({
   planId: planIdSchema,
   scanId: scanIdSchema,
@@ -355,6 +400,21 @@ const resolvedFindingPathSchema = z.object({
 const sarifExportPayloadSchema = z.object({
   sarifJson: z.string().min(2).max(50 * 1024 * 1024),
   suggestedFileName: z.string().min(1).max(240),
+});
+
+const reportExportPayloadSchema = z.object({
+  format: reportExportFormatSchema,
+  content: z.string().min(2).max(50 * 1024 * 1024),
+  suggestedFileName: z.string().min(1).max(240),
+});
+
+const ruleCatalogItemSchema = z.object({
+  id: idSchema,
+  title: z.string().min(1).max(240),
+  category: z.enum(['configuration', 'skill', 'mcp', 'memory', 'secret']),
+  severity: z.enum(['high', 'medium', 'low']),
+  explanation: z.string().min(1).max(2_000),
+  source: z.enum(['builtin', 'structured', 'deep']),
 });
 
 const remediationItemSchema = z.object({
@@ -401,6 +461,8 @@ const workerPayloadSchema = z.union([
   scanResultSchema,
   z.array(scanResultSchema),
   sarifExportPayloadSchema,
+  reportExportPayloadSchema,
+  z.array(ruleCatalogItemSchema),
   remediationPreviewSchema,
   batchRemediationPreviewSchema,
   mcpDisablePreviewSchema,
@@ -414,6 +476,9 @@ const workerPayloadSchema = z.union([
   trustFindingOutcomeSchema,
   removeTrustOutcomeSchema,
   pruneTrustOutcomeSchema,
+  engineDiagnosticsSchema,
+  ollamaProbeResultSchema,
+  clearCacheOutcomeSchema,
   okAckSchema,
 ]);
 
@@ -428,6 +493,15 @@ export const workerRequestSchema = z.discriminatedUnion('operation', [
     options: scanOptionsSchema.optional(),
   }),
   z.object({ ...versionEnvelope, requestId: idSchema, operation: z.literal('export-sarif'), scanId: scanIdSchema }),
+  z.object({
+    ...versionEnvelope,
+    requestId: idSchema,
+    operation: z.literal('export-report'),
+    scanId: scanIdSchema,
+    format: reportExportFormatSchema,
+    redactPaths: z.boolean(),
+  }),
+  z.object({ ...versionEnvelope, requestId: idSchema, operation: z.literal('list-rules') }),
   z.object({ ...versionEnvelope, requestId: idSchema, operation: z.literal('plan-fixes'), scanId: scanIdSchema }),
   z.object({
     ...versionEnvelope,
@@ -516,6 +590,14 @@ export const workerRequestSchema = z.discriminatedUnion('operation', [
     operation: z.literal('scan-history'),
     targetId: targetIdSchema.optional(),
   }),
+  z.object({ ...versionEnvelope, requestId: idSchema, operation: z.literal('get-diagnostics') }),
+  z.object({ ...versionEnvelope, requestId: idSchema, operation: z.literal('clear-scan-cache') }),
+  z.object({
+    ...versionEnvelope,
+    requestId: idSchema,
+    operation: z.literal('probe-ollama'),
+    baseUrl: ollamaBaseUrlSchema.optional(),
+  }),
 ]);
 
 export const workerMessageSchema = z.union([
@@ -543,6 +625,8 @@ export {
   remediationPreviewSchema,
   remediationTransactionSchema,
   sarifExportPayloadSchema,
+  reportExportPayloadSchema,
+  ruleCatalogItemSchema,
   scanResultSchema,
   targetSummarySchema,
 };
