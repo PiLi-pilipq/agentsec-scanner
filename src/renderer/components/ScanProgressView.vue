@@ -2,6 +2,7 @@
 import { CheckCircle2, Clock3, Cpu, Database, FileCheck2, FolderSearch, LockKeyhole, Network, Settings2 } from '@lucide/vue';
 import type { ScanProgressEvent, TargetSummary } from '../../shared/contracts';
 import type { BatchScanState } from '../composables/use-scanner';
+import AgentAvatar from './AgentAvatar.vue';
 
 defineProps<{
   progress: ScanProgressEvent;
@@ -29,21 +30,24 @@ const stageState = (percent: number, index: number): 'done' | 'active' | 'pendin
 
 <template>
   <section class="scan-view">
-    <header class="page-header">
-      <div>
-        <h1>{{ batch?.active ? '正在批量扫描本机应用' : '正在进行本地安全扫描' }}</h1>
-        <p>
-          <template v-if="batch?.active">
-            当前进度 {{ batch.currentIndex }} / {{ batch.total }} · {{ batch.currentTargetName || target?.name || '智能体' }}
-          </template>
-          <template v-else>
-            {{ target?.name ?? '智能体' }} · 正在执行全面安全检查
-          </template>
-        </p>
+    <header class="page-header scan-header">
+      <div class="scan-header-title">
+        <AgentAvatar :name="batch?.currentTargetName || target?.name || 'AI'" :adapter-id="target?.adapterId" size="lg" />
+        <div>
+          <h1>{{ batch?.active ? '正在批量扫描本机应用' : '正在进行本地安全扫描' }}</h1>
+          <p>
+            <template v-if="batch?.active">
+              进度 {{ batch.currentIndex }} / {{ batch.total }} · 当前：{{ batch.currentTargetName || target?.name || '智能体' }}
+            </template>
+            <template v-else>
+              {{ target?.name ?? '智能体' }} · 正在执行 AST 与语义安全分析
+            </template>
+          </p>
+        </div>
       </div>
       <div class="page-actions">
-        <span class="running-pill"><span class="status-dot busy" />{{ batch?.active ? `批量 ${batch.currentIndex}/${batch.total}` : '扫描中' }}</span>
-        <button class="secondary-action" type="button" @click="emit('cancel')">取消扫描</button>
+        <span class="running-pill"><span class="status-dot busy" />{{ batch?.active ? `${batch.currentIndex} / ${batch.total}` : '运行中' }}</span>
+        <button class="secondary-action" type="button" @click="emit('cancel')">取消</button>
       </div>
     </header>
 
@@ -87,10 +91,8 @@ const stageState = (percent: number, index: number): 'done' | 'active' | 'pendin
           :class="item.status"
         >
           <span class="batch-queue-name">
-            <CheckCircle2 v-if="item.status === 'done'" :size="14" style="color: var(--success); flex-shrink: 0;" />
-            <span v-else-if="item.status === 'scanning'" class="status-dot busy" />
-            <Clock3 v-else :size="13" style="color: var(--subtle); flex-shrink: 0;" />
-            <span>{{ item.targetName }}</span>
+            <AgentAvatar :name="item.targetName" size="xs" />
+            <span class="batch-queue-label">{{ item.targetName }}</span>
           </span>
           <span v-if="item.status === 'done'" class="posture-badge" :class="(item.highCount ?? 0) > 0 ? 'high' : (item.totalCount ?? 0) > 0 ? 'medium' : 'clean'">
             {{ (item.highCount ?? 0) > 0 ? `${item.highCount}高` : (item.totalCount ?? 0) > 0 ? `${item.totalCount}项` : '安全' }}

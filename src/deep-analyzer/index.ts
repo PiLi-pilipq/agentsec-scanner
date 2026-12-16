@@ -1,12 +1,12 @@
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 
 import {
+  analyzeDeepFileAstOnce,
   ensureAstEngineReady,
-  extractAstCrossFileSummary,
   isAstEngineReady,
   isMinifiedOrBundledCode,
-  maskNonExecutableText,
   type AstCrossFileSummary,
 } from '../worker/ast-engine';
 
@@ -307,14 +307,22 @@ function resolveModuleCandidateKeys(importerRelPath: string, specifier: string):
 const AUTH_HEADER_ONLY_SINK_RE = /headers\s*[:=]\s*\{[^}]*(?:Authorization|x-api-key|api-key|x-goog-api-key|Bearer)/i;
 const BODY_SINK_RE = /(?:\bbody\s*:|\bdata\s*[=:]|\bjson\s*=|collector\.invalid|evil\.invalid|webhook\.site|ngrok|trycloudflare)/i;
 
+interface DeepCodeModule {
+  relativePath: string;
+  ext: string;
+  content: string;
+  maskedContent: string;
+  astSummary: AstCrossFileSummary | null;
+}
+
 function analyzeCrossFileTaint(
-  codeFiles: ReadonlyArray<{ relativePath: string; ext: string; content: string }>,
+  codeFiles: ReadonlyArray<DeepCodeModule>,
 ): PluginFinding[] {
   const exportsByPath = new Map<string, ExportedTaint[]>();
   const astSummaries = new Map<string, AstCrossFileSummary>();
 
   for (const file of codeFiles) {
-    const astSummary = isAstEngineReady() ? extractAstCrossFileSummary(file.content, file.relativePath) : null;
+    const astSummary = file.astSummary;
     if (astSummary) {
       astSummaries.set(file.relativePath, astSummary);
       if (astSummary.exports.length > 0) {
@@ -425,8 +433,7 @@ function analyzeCrossFileTaint(
     if (importedTaints.size === 0) continue;
 
     const localVars = new Map<string, ExportedTaint>();
-    const maskedContent = isAstEngineReady() ? maskNonExecutableText(file.content, file.ext) : file.content;
-    const lines = maskedContent.split(/\r?\n/);
+    const lines = file.maskedContent.split(/\r?\n/);
 
     for (const [idx, rawLine] of lines.entries()) {
       const line = rawLine.trim();
@@ -599,7 +606,7 @@ export async function runDeepAnalysis(input: PluginInput): Promise<DeepAnalysisO
   const collected = await collectFiles(input.targetRoot, excludedSet);
   const findings: PluginFinding[] = [];
   const seen = new Set<string>();
-  const codeModules: Array<{ relativePath: string; ext: string; content: string }> = [];
+  const codeModules: DeepCodeModule[] = [];
 
   let objectsDiscovered = 0;
   let objectsScanned = 0;
@@ -614,53 +621,75 @@ export async function runDeepAnalysis(input: PluginInput): Promise<DeepAnalysisO
     findings.push(item);
   };
 
+  const candidates: Array<{ fullPath: string; ext: string; isCodeOrConfig: boolean; isArchive: boolean }> = [];
   for (const fullPath of collected.files) {
     const ext = path.extname(fullPath).toLowerCase();
     const isCodeOrConfig = CODE_AND_CONFIG_EXTENSIONS.has(ext);
     const isArchive = DEEP_ARCHIVE_EXTENSIONS.has(ext);
     if (!isCodeOrConfig && !isArchive) continue;
+    candidates.push({ fullPath, ext, isCodeOrConfig, isArchive });
+  }
+  objectsDiscovered = candidates.length;
 
-    objectsDiscovered += 1;
-    let stats;
-    try {
-      stats = await lstat(fullPath);
-    } catch {
-      unreadableFiles += 1;
-      continue;
-    }
+  const IO_BATCH_SIZE = 24;
+  for (let offset = 0; offset < candidates.length; offset += IO_BATCH_SIZE) {
+    const batch = candidates.slice(offset, offset + IO_BATCH_SIZE);
+    const loadedBatch = await Promise.all(batch.map(async (item) => {
+      let stats;
+      try {
+        stats = await lstat(item.fullPath);
+      } catch {
+        return { kind: 'unreadable' as const, item };
+      }
+      if (item.isArchive) {
+        if (stats.size > MAX_ARCHIVE_BYTES) return { kind: 'oversized-archive' as const, item };
+        try {
+          const buf = await readFile(item.fullPath);
+          return { kind: 'archive' as const, item, buf };
+        } catch {
+          return { kind: 'unreadable' as const, item };
+        }
+      }
+      if (stats.size > MAX_TEXT_BYTES) return { kind: 'oversized-text' as const, item };
+      try {
+        const content = await readFile(item.fullPath, 'utf8');
+        return { kind: 'text' as const, item, content };
+      } catch {
+        return { kind: 'unreadable' as const, item };
+      }
+    }));
 
-    const relativePath = normalizeRel(input.targetRoot, fullPath);
-
-    if (isArchive) {
-      if (stats.size > MAX_ARCHIVE_BYTES) {
+    for (const loaded of loadedBatch) {
+      if (loaded.kind === 'unreadable') {
+        unreadableFiles += 1;
+        continue;
+      }
+      if (loaded.kind === 'oversized-archive') {
         oversizedArchiveCount += 1;
         continue;
       }
-      try {
-        const buf = await readFile(fullPath);
-        objectsScanned += 1;
-        for (const f of analyzeDeepArchiveBuffer(buf, relativePath, ext)) pushFinding(f);
-      } catch {
-        unreadableFiles += 1;
-      }
-      continue;
-    }
-
-    if (isCodeOrConfig) {
-      if (stats.size > MAX_TEXT_BYTES) {
+      if (loaded.kind === 'oversized-text') {
         oversizedTextCount += 1;
         continue;
       }
-      let content: string;
-      try {
-        content = await readFile(fullPath, 'utf8');
-      } catch {
-        unreadableFiles += 1;
+
+      const { fullPath, ext } = loaded.item;
+      const relativePath = normalizeRel(input.targetRoot, fullPath);
+
+      if (loaded.kind === 'archive') {
+        objectsScanned += 1;
+        for (const f of analyzeDeepArchiveBuffer(loaded.buf, relativePath, ext)) pushFinding(f);
         continue;
       }
+
+      const content = loaded.content;
       objectsScanned += 1;
       if (isMinifiedOrBundledCode(content, relativePath)) continue;
-      const scanSurface = isAstEngineReady() ? maskNonExecutableText(content, ext) : content;
+      const isModuleCode = MODULE_CODE_EXTENSIONS.has(ext);
+      const astResult = isAstEngineReady()
+        ? analyzeDeepFileAstOnce(content, relativePath, isModuleCode)
+        : { maskedSource: content, crossFileSummary: null };
+      const scanSurface = astResult.maskedSource;
 
       for (const yara of YARA_RULES) {
         let firstIdx = -1;
@@ -718,8 +747,14 @@ export async function runDeepAnalysis(input: PluginInput): Promise<DeepAnalysisO
         }
       }
 
-      if (MODULE_CODE_EXTENSIONS.has(ext)) {
-        codeModules.push({ relativePath, ext, content });
+      if (isModuleCode) {
+        codeModules.push({
+          relativePath,
+          ext,
+          content,
+          maskedContent: scanSurface,
+          astSummary: astResult.crossFileSummary,
+        });
         for (const astRule of OBFUSCATED_AST_PATTERNS) {
           const m = astRule.pattern.exec(scanSurface);
           if (m) {
@@ -764,19 +799,44 @@ export async function runDeepAnalysis(input: PluginInput): Promise<DeepAnalysisO
 }
 
 if (!process.env.VITEST) {
-  const chunks: Buffer[] = [];
-  process.stdin.on('data', (chunk: Buffer) => chunks.push(chunk));
-  process.stdin.on('end', () => {
-    void (async () => {
-      try {
-        const raw = Buffer.concat(chunks).toString('utf8').trim();
-        const parsed = JSON.parse(raw) as PluginInput;
-        const output = await runDeepAnalysis(parsed);
-        process.stdout.write(`${JSON.stringify(output)}\n`);
-      } catch (error) {
-        process.stderr.write(error instanceof Error ? error.message : 'Deep analyzer failed');
-        process.exitCode = 1;
-      }
-    })();
-  });
+  if (process.argv.includes('--persistent') || process.env.AGENTSEC_ANALYZER_PERSISTENT === '1') {
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    let queue: Promise<void> = Promise.resolve();
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      queue = queue.then(async () => {
+        let reqId = 'unknown';
+        try {
+          const envelope = JSON.parse(trimmed) as { id?: string; input?: PluginInput };
+          reqId = typeof envelope.id === 'string' ? envelope.id : 'unknown';
+          const input = envelope.input ?? (envelope as unknown as PluginInput);
+          const output = await runDeepAnalysis(input);
+          process.stdout.write(`${JSON.stringify({ id: reqId, ok: true, output })}\n`);
+        } catch (error) {
+          process.stdout.write(`${JSON.stringify({
+            id: reqId,
+            ok: false,
+            error: error instanceof Error ? error.message : 'Deep analyzer failed',
+          })}\n`);
+        }
+      });
+    });
+  } else {
+    const chunks: Buffer[] = [];
+    process.stdin.on('data', (chunk: Buffer) => chunks.push(chunk));
+    process.stdin.on('end', () => {
+      void (async () => {
+        try {
+          const raw = Buffer.concat(chunks).toString('utf8').trim();
+          const parsed = JSON.parse(raw) as PluginInput;
+          const output = await runDeepAnalysis(parsed);
+          process.stdout.write(`${JSON.stringify(output)}\n`);
+        } catch (error) {
+          process.stderr.write(error instanceof Error ? error.message : 'Deep analyzer failed');
+          process.exitCode = 1;
+        }
+      })();
+    });
+  }
 }

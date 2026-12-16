@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import * as zlib from 'node:zlib';
 import { gunzipSync } from 'node:zlib';
 
 import type {
@@ -40,11 +41,11 @@ import {
   type HostDefaultPolicy,
 } from './asset-inventory';
 import {
-  analyzeCodeAstPrecision,
+  analyzeCodeFileAstUnified,
   ensureAstEngineReady,
 } from './ast-engine';
 import type { InternalTarget } from './discovery';
-import { runOptionalDeepPlugin } from './deep-plugin';
+import { getVerifiedDeepPluginIdentity, runOptionalDeepPlugin, type DeepPluginResult } from './deep-plugin';
 import { runLocalOllamaSemanticReview } from './ollama-judge';
 import { runOnnxSemanticGuard } from './onnx-semantic-guard';
 import {
@@ -58,6 +59,13 @@ import {
 import { runOsvSupplyChainScan } from './osv-scanner';
 import { inferStandards } from './owasp-taxonomy';
 import { resolveFindingRecipe } from './remediation-recipes';
+import {
+  closeSharedScanCache,
+  getSharedScanCache,
+  SCAN_CACHE_ENGINE_VERSION,
+  type CachedAnalyzerBump,
+  type CachedFileAnalysis,
+} from './scan-cache';
 import { buildStableFingerprint, computeScanDiff } from './scan-diff';
 import { analyzeSourceDataflow } from './source-dataflow';
 import {
@@ -79,8 +87,23 @@ const MAX_SQLITE_ENTRIES = 400;
 const MAX_ARCHIVE_OUTPUT_BYTES = 64 * 1024 * 1024;
 const MAX_SESSION_FILES = 200;
 const MAX_SESSION_FILE_BYTES = 512 * 1024;
+const MAX_SESSION_DECOMPRESSED_BYTES = 2 * 1024 * 1024;
 const MAX_EXTENSION_FILES = 300;
 const MAX_EXTENSION_FILE_BYTES = 512 * 1024;
+const COMPRESSED_SESSION_RE = /\.(?:jsonl?|log|txt|md)\.(?:zst|gz)$/i;
+
+const decompressSessionBuffer = (buffer: Buffer, filePath: string): string | null => {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.zst')) {
+    const zstdDecompress = (zlib as { zstdDecompressSync?: (buf: Buffer, opts?: { maxOutputLength?: number }) => Buffer }).zstdDecompressSync;
+    if (typeof zstdDecompress !== 'function') return null;
+    return zstdDecompress(buffer, { maxOutputLength: MAX_SESSION_DECOMPRESSED_BYTES }).toString('utf8');
+  }
+  if (lower.endsWith('.gz')) {
+    return gunzipSync(buffer, { maxOutputLength: MAX_SESSION_DECOMPRESSED_BYTES }).toString('utf8');
+  }
+  return buffer.toString('utf8');
+};
 
 const TEXT_EXTENSIONS = new Set([
   '.json', '.jsonc', '.jsonl', '.yaml', '.yml', '.toml', '.ini', '.conf', '.cfg',
@@ -300,6 +323,10 @@ async function collectFromRoot(
     let entries;
     try {
       entries = await readdir(current, { withFileTypes: true });
+      if (inSession) {
+        // Sample the most recent session date folders and files first (e.g. 2026/12 before 2026/08).
+        entries.sort((a, b) => b.name.localeCompare(a.name));
+      }
     } catch {
       addSkip(options.state.skipped, 'unreadable');
       continue;
@@ -1527,6 +1554,13 @@ export async function scanTarget(
   const scanId = `scan_${randomUUID()}`;
   emit({ type: 'scan-progress', scanId, phase: 'discovering', percent: 4, message: '正在确认扫描范围' });
   const activeRulePack = await loadRulePack();
+  const skillRules = activeRulePack.rules.filter((rule) => rule.scope === 'skill');
+  const memoryRules = activeRulePack.rules.filter((rule) => rule.scope === 'memory');
+  const anyRules = activeRulePack.rules.filter((rule) => rule.scope === 'any');
+  const extPackageRules = activeRulePack.rules.filter((rule) => rule.scope === 'skill' || rule.scope === 'any');
+  const sessionRules = activeRulePack.rules.filter(
+    (rule) => rule.scope === 'memory' || rule.scope === 'any' || rule.id.startsWith(SESSION_PROMPT_INJECTION_RULE_PREFIX),
+  );
   const includeSessionContext = Boolean(options.includeSessionContext);
   const includeInstalledExtensions = Boolean(options.includeInstalledExtensions);
   const inventory = await collectTargetFiles(target, includeSessionContext, includeInstalledExtensions);
@@ -1618,460 +1652,36 @@ export async function scanTarget(
   rulePackAnalyzer.objectsScanned = 1;
   rulePackAnalyzer.status = activeRulePack.status;
   if (activeRulePack.reason) rulePackAnalyzer.reasons.add(activeRulePack.reason);
+  const analyzerById = new Map(analyzers.map((entry) => [entry.id, entry]));
+  const dataDir = process.env.AGENTSEC_DATA_DIR;
+  const scanCache = getSharedScanCache(dataDir);
+  const deepManifestEntries: string[] = [];
   let filesScanned = 0;
 
-  for (const [index, item] of inventory.items.entries()) {
-    const { filePath, relativePath, withinPrimaryRoot } = item;
-    let stats;
-    try { stats = await lstat(filePath); }
-    catch { addSkip(inventory.skipped, 'unreadable'); continue; }
-    const extension = path.extname(filePath).toLowerCase();
-    const configPath = isConfigPath(relativePath);
-    const mcpPath = isMcpPath(relativePath);
-    const skillPath = isSkillPath(relativePath, skillRoots);
-    const memoryPath = isMemoryPath(relativePath);
-    let inspected = false;
-    let cachedBuffer: Buffer | undefined;
+  // Overlap signed deep-analyzer subprocess with the main file loop whenever we know
+  // this target does not have a cached deep result (or as soon as a regular file misses cache).
+  const canCacheDeep = Boolean(scanCache && !inventory.skipped.has('file-limit'));
+  const verifiedDeepPlugin = canCacheDeep ? await getVerifiedDeepPluginIdentity() : null;
+  const deepCacheKey = verifiedDeepPlugin
+    ? `${target.rootPath}\0${SCAN_CACHE_ENGINE_VERSION}\0${verifiedDeepPlugin.entrypointSha256}\0${JSON.stringify({
+      excluded: target.excludedSubpaths ?? [],
+      extra: (target.additionalRoots ?? []).map((r) => r.rootPath),
+    })}`
+    : undefined;
+  const hasCachedDeep = Boolean(deepCacheKey && scanCache?.hasDeepEntry(deepCacheKey));
+  let earlyDeepPromise: Promise<DeepPluginResult> | null = null;
+  const launchEarlyDeepIfNeeded = (): void => {
+    if (earlyDeepPromise !== null) return;
+    earlyDeepPromise = runOptionalDeepPlugin(target.rootPath, {
+      excludedSubpaths: target.excludedSubpaths,
+      additionalRoots: target.additionalRoots,
+    });
+  };
+  if (!hasCachedDeep) {
+    launchEarlyDeepIfNeeded();
+  }
 
-    if (item.isSessionContext) {
-      sessionAnalyzer.objectsDiscovered += 1;
-      if (!isTextPath(filePath)) continue;
-      if (stats.size > MAX_SESSION_FILE_BYTES) {
-        sessionAnalyzer.status = 'degraded';
-        sessionAnalyzer.reasons.add('至少一个会话文件超过 512 KiB 抽样上限已跳过');
-        addSkip(inventory.skipped, 'too-large');
-        continue;
-      }
-      let sessionText: string;
-      try {
-        sessionText = await readFile(filePath, 'utf8');
-      } catch {
-        addSkip(inventory.skipped, 'unreadable');
-        continue;
-      }
-      sessionAnalyzer.objectsScanned += 1;
-      filesScanned += 1;
-      const beforeSessionFindings = findings.length;
-      addDrafts(
-        textRuleFindings(
-          sessionText,
-          relativePath,
-          skillRoots,
-          activeRulePack.rules,
-          new Set<RuleScope>(['memory', 'any']),
-          {
-            forceMatchAllowedScopes: true,
-            includeRuleIds: (rule) => rule.id.startsWith(SESSION_PROMPT_INJECTION_RULE_PREFIX),
-          },
-        ),
-        findings,
-        seen,
-        analyzers,
-        sessionAnalyzer.id,
-      );
-      if (findings.length > beforeSessionFindings && sessionText.length <= 65_536) {
-        snippetsByPath.set(relativePath, sessionText);
-      }
-      continue;
-    }
-
-    if (item.isExtensionPackage) {
-      extCodeAnalyzer.objectsDiscovered += 1;
-      const pkgRoot = extensionPackageRoot(relativePath);
-      if (!isTextPath(filePath)) continue;
-      if (stats.size > MAX_EXTENSION_FILE_BYTES) {
-        extCodeAnalyzer.status = 'degraded';
-        extCodeAnalyzer.reasons.add('至少一个插件源码文件超过 512 KiB 上限已跳过');
-        if (pkgRoot) extensionSkippedFiles.set(pkgRoot, (extensionSkippedFiles.get(pkgRoot) ?? 0) + 1);
-        addSkip(inventory.skipped, 'too-large');
-        continue;
-      }
-      let extText: string;
-      try {
-        extText = await readFile(filePath, 'utf8');
-      } catch {
-        if (pkgRoot) extensionSkippedFiles.set(pkgRoot, (extensionSkippedFiles.get(pkgRoot) ?? 0) + 1);
-        addSkip(inventory.skipped, 'unreadable');
-        continue;
-      }
-      extCodeAnalyzer.objectsScanned += 1;
-      filesScanned += 1;
-      if (pkgRoot) extensionScannedFiles.set(pkgRoot, (extensionScannedFiles.get(pkgRoot) ?? 0) + 1);
-      if (['package.json', 'package-lock.json', 'requirements.txt', 'pyproject.toml'].includes(path.basename(filePath).toLowerCase())) {
-        manifestContents.push({ relativePath, content: extText });
-      }
-      const extAst = analyzeCodeAstPrecision(extText, relativePath);
-      if (extAst.usedAst) {
-        astPrecisionAnalyzer.objectsDiscovered += 1;
-        astPrecisionAnalyzer.objectsScanned += 1;
-        totalAuthHeaderCleared += extAst.stats.authHeaderCallsRecognized;
-        totalSafeCallsCleared += extAst.stats.safeCallsCleared;
-        totalObfuscatedDecoded += extAst.stats.obfuscatedDecoded;
-      }
-      addDrafts(
-        textRuleFindings(
-          extAst.maskedSource,
-          relativePath,
-          skillRoots,
-          activeRulePack.rules,
-          new Set<RuleScope>(['skill', 'any']),
-          {
-            forceMatchAllowedScopes: true,
-            ...(extAst.usedAst ? { excludeRuleIds: extAst.authoritativeRules } : {}),
-          },
-        ),
-        findings,
-        seen,
-        analyzers,
-        extCodeAnalyzer.id,
-      );
-      if (extAst.findings.length > 0) {
-        addDrafts(extAst.findings, findings, seen, analyzers, astPrecisionAnalyzer.id);
-      }
-      if (SOURCE_DATAFLOW_EXTENSIONS.has(extension)) {
-        addDrafts(
-          analyzeSourceDataflow(extText, relativePath),
-          findings,
-          seen,
-          analyzers,
-          extCodeAnalyzer.id,
-        );
-      }
-      continue;
-    }
-
-    if (SENSITIVE_PATH_RE.test(relativePath)) {
-      const permissionAnalyzer = analyzers.find((entry) => entry.id === 'filesystem-permissions')!;
-      permissionAnalyzer.objectsDiscovered += 1;
-      permissionAnalyzer.objectsScanned += 1;
-      inspected = true;
-      if (process.platform !== 'win32' && (stats.mode & 0o077) !== 0) addDrafts([{
-        ruleId: 'PERM-001', severity: 'medium', category: 'configuration', title: '敏感配置文件的访问权限过宽',
-        explanation: '同一台设备上的其他账户可能读取该文件。', recommendation: '将文件访问权限限制为仅当前用户可读写。',
-        relativePath, selector: 'filesystem.permissions', summary: '检测到 group 或 other 账户可访问该文件。',
-        fixability: withinPrimaryRoot ? 'safe' : 'manual',
-        ...(withinPrimaryRoot ? { recipeId: 'tighten-file-permissions' } : {}),
-      }], findings, seen, analyzers, 'filesystem-permissions');
-      if (process.platform === 'win32') {
-        permissionAnalyzer.status = 'degraded';
-        permissionAnalyzer.reasons.add('Windows ACL 检查需要平台适配器，未使用 POSIX mode 代替');
-      }
-    }
-
-    const hashCandidate = !INERT_ASSET_EXTENSIONS.has(extension)
-      && (skillPath || ARCHIVE_EXTENSIONS.has(extension) || BINARY_EXTENSIONS.has(extension));
-    if (hashCandidate) {
-      const threatAnalyzer = analyzers.find((entry) => entry.id === 'threat-intelligence')!;
-      threatAnalyzer.objectsDiscovered += 1;
-      if (stats.size <= MAX_HASH_BYTES) {
-        try {
-          const buffer = await readFile(filePath);
-          cachedBuffer = buffer;
-          threatAnalyzer.objectsScanned += 1;
-          inspected = true;
-          const hash = createHash('sha256').update(buffer).digest('hex');
-          const campaign = KNOWN_MALICIOUS_HASHES.get(hash);
-          if (campaign) addDrafts([{
-            ruleId: 'IOC-KNOWN-MALICIOUS-HASH', severity: 'high', category: 'skill', title: '扩展文件命中已知恶意样本',
-            explanation: '该文件与已知恶意活动样本完全一致。', recommendation: '立即隔离扩展，检查账号凭据和异常外联。',
-            relativePath, selector: 'sha256', summary: `文件哈希命中威胁情报：${campaign}。`, fixability: 'manual',
-          }], findings, seen, analyzers, 'threat-intelligence');
-          if (extension === '.zip') {
-            const archiveAnalyzer = analyzers.find((entry) => entry.id === 'archive-structure')!;
-            archiveAnalyzer.objectsDiscovered += 1;
-            try {
-              archiveAnalyzer.objectsScanned += 1;
-              addDrafts(analyzeZipStructure(buffer, relativePath), findings, seen, analyzers, archiveAnalyzer.id);
-            } catch (error) {
-              archiveAnalyzer.status = 'degraded';
-              archiveAnalyzer.reasons.add(error instanceof Error ? error.message : 'ZIP 结构检查失败');
-              addSkip(inventory.skipped, 'parse-error');
-            }
-          }
-          if (isTarArchive(relativePath)) {
-            const archiveAnalyzer = analyzers.find((entry) => entry.id === 'archive-structure')!;
-            archiveAnalyzer.objectsDiscovered += 1;
-            try {
-              archiveAnalyzer.objectsScanned += 1;
-              addDrafts(analyzeTarStructure(buffer, relativePath), findings, seen, analyzers, archiveAnalyzer.id);
-            } catch (error) {
-              archiveAnalyzer.status = 'degraded';
-              archiveAnalyzer.reasons.add(error instanceof Error ? error.message : 'TAR 结构检查失败');
-              addSkip(inventory.skipped, 'parse-error');
-            }
-          }
-          const binaryAnalyzer = analyzers.find((entry) => entry.id === 'binary-magic')!;
-          binaryAnalyzer.objectsDiscovered += 1;
-          binaryAnalyzer.objectsScanned += 1;
-          addDrafts(analyzeBinaryMagic(buffer, relativePath), findings, seen, analyzers, binaryAnalyzer.id);
-        } catch { addSkip(inventory.skipped, 'unreadable'); }
-      } else {
-        threatAnalyzer.status = 'degraded';
-        threatAnalyzer.reasons.add('部分文件超过威胁情报哈希预算');
-      }
-    }
-
-    if (SQLITE_EXTENSIONS.has(extension) && memoryPath) {
-      const memorySqlite = analyzers.find((entry) => entry.id === 'memory-sqlite')!;
-      memorySqlite.objectsDiscovered += 1;
-      if (stats.size <= MAX_SQLITE_BYTES) {
-        try {
-          const entries = sqliteTextEntries(filePath);
-          memorySqlite.objectsScanned += 1;
-          inspected = true;
-          for (const entry of entries) {
-            const drafts = textRuleFindings(entry.value, relativePath, skillRoots, activeRulePack.rules, new Set<RuleScope>(['memory', 'any']))
-              .map((draft) => ({ ...draft, selector: entry.selector }));
-            addDrafts(drafts, findings, seen, analyzers, 'memory-sqlite');
-          }
-        } catch {
-          addSkip(inventory.skipped, 'parse-error');
-          memorySqlite.status = 'degraded';
-          memorySqlite.reasons.add('至少一个 SQLite 记忆库无法只读解析');
-        }
-      } else {
-        addSkip(inventory.skipped, 'too-large');
-        memorySqlite.status = 'degraded';
-        memorySqlite.reasons.add('至少一个 SQLite 记忆库超过大小预算');
-      }
-    } else if (!isTextPath(filePath)) {
-      if (!inspected) addSkip(inventory.skipped, 'unsupported-type');
-      if (ARCHIVE_EXTENSIONS.has(extension) || BINARY_EXTENSIONS.has(extension)) {
-        deep.objectsDiscovered += 1;
-        deep.reasons.add('归档或二进制文件已完成哈希与文件魔数检查，但未执行内容解包、YARA 与字节码分析');
-      }
-      if (inspected) filesScanned += 1;
-      continue;
-    }
-
-    if (isTextPath(filePath)) {
-      if (stats.size > MAX_FILE_BYTES) {
-        addSkip(inventory.skipped, 'too-large');
-        for (const analyzer of analyzers) {
-          if ((configPath && analyzer.id === 'configuration-structured') || (mcpPath && analyzer.id === 'mcp-structured')
-            || (skillPath && analyzer.id === 'skill-signature') || (memoryPath && analyzer.id === 'memory-rules')) {
-            analyzer.status = 'degraded';
-            analyzer.reasons.add('至少一个目标文件超过快速内容检查预算');
-          }
-        }
-        if (inspected) filesScanned += 1;
-        continue;
-      }
-      let content: string;
-      try { content = cachedBuffer ? cachedBuffer.toString('utf8') : await readFile(filePath, 'utf8'); }
-      catch { addSkip(inventory.skipped, 'unreadable'); if (inspected) filesScanned += 1; continue; }
-      inspected = true;
-
-      const baseLower = path.basename(filePath).toLowerCase();
-      if (['package.json', 'package-lock.json', 'requirements.txt', 'pyproject.toml', 'uv.lock', 'poetry.lock'].includes(baseLower)) {
-        manifestContents.push({ relativePath, content });
-      }
-
-      const findingsBeforeFile = findings.length;
-      const isTestOrEvalFile = TEST_OR_EVAL_PATH_RE.test(relativePath);
-      if (!isTestOrEvalFile) {
-        const unicodeCategory: ScanCategory = mcpPath ? 'mcp' : skillPath ? 'skill' : memoryPath ? 'memory' : 'configuration';
-        const unicodeAnalyzer = analyzers.find((entry) => entry.id === 'unicode-poisoning')!;
-        unicodeAnalyzer.objectsDiscovered += 1;
-        unicodeAnalyzer.objectsScanned += 1;
-        addDrafts(analyzeUnicodePoisoning(content, relativePath, unicodeCategory), findings, seen, analyzers, unicodeAnalyzer.id);
-      }
-
-      if (skillPath) {
-        const subAgentResult = extractSubAgentFromMarkdown(content, relativePath);
-        if (subAgentResult.agent) {
-          const agentDefAnalyzer = analyzers.find((entry) => entry.id === 'agent-definitions')!;
-          agentDefAnalyzer.objectsDiscovered += 1;
-          agentDefAnalyzer.objectsScanned += 1;
-          inventoryAgents.push(subAgentResult.agent);
-          addDrafts(subAgentResult.findings, findings, seen, analyzers, agentDefAnalyzer.id);
-        }
-        const skillExt = extractSkillExtensionFromMarkdown(content, relativePath);
-        if (skillExt) inventoryExtensions.push(skillExt);
-
-        const matchedSkillRoot = skillRoots.find((root) => root === '' || relativePath === root || relativePath.startsWith(`${root}/`));
-        if (matchedSkillRoot !== undefined) {
-          const list = skillFileDigests.get(matchedSkillRoot) ?? [];
-          list.push(`${relativePath}:${createHash('sha256').update(content).digest('hex')}`);
-          skillFileDigests.set(matchedSkillRoot, list);
-        }
-        const analyzer = analyzers.find((entry) => entry.id === 'skill-signature')!;
-        analyzer.objectsDiscovered += 1;
-        analyzer.objectsScanned += 1;
-        const skillAst = !isTestOrEvalFile && EXECUTABLE_CODE_EXTENSIONS.has(extension)
-          ? analyzeCodeAstPrecision(content, relativePath)
-          : null;
-        if (skillAst?.usedAst) {
-          astPrecisionAnalyzer.objectsDiscovered += 1;
-          astPrecisionAnalyzer.objectsScanned += 1;
-          totalAuthHeaderCleared += skillAst.stats.authHeaderCallsRecognized;
-          totalSafeCallsCleared += skillAst.stats.safeCallsCleared;
-          totalObfuscatedDecoded += skillAst.stats.obfuscatedDecoded;
-        }
-        addDrafts(
-          textRuleFindings(
-            skillAst?.usedAst ? skillAst.maskedSource : content,
-            relativePath,
-            skillRoots,
-            activeRulePack.rules,
-            new Set<RuleScope>(['skill']),
-            skillAst?.usedAst ? { excludeRuleIds: skillAst.authoritativeRules } : undefined,
-          ),
-          findings,
-          seen,
-          analyzers,
-          analyzer.id,
-        );
-        if (skillAst && skillAst.findings.length > 0) {
-          addDrafts(skillAst.findings, findings, seen, analyzers, astPrecisionAnalyzer.id);
-        }
-        const dataflowAnalyzer = analyzers.find((entry) => entry.id === 'source-dataflow')!;
-        if (!isTestOrEvalFile && SOURCE_DATAFLOW_EXTENSIONS.has(extension)) {
-          dataflowAnalyzer.objectsDiscovered += 1;
-          dataflowAnalyzer.objectsScanned += 1;
-          addDrafts(analyzeSourceDataflow(content, relativePath), findings, seen, analyzers, dataflowAnalyzer.id);
-        }
-      }
-      if (memoryPath) {
-        const analyzer = analyzers.find((entry) => entry.id === 'memory-rules')!;
-        analyzer.objectsDiscovered += 1;
-        analyzer.objectsScanned += 1;
-        addDrafts(textRuleFindings(content, relativePath, skillRoots, activeRulePack.rules, new Set<RuleScope>(['memory'])), findings, seen, analyzers, analyzer.id);
-      }
-      const secretAnalyzer = analyzers.find((entry) => entry.id === 'secret-signature')!;
-      secretAnalyzer.objectsDiscovered += 1;
-      secretAnalyzer.objectsScanned += 1;
-      addDrafts(textRuleFindings(content, relativePath, skillRoots, activeRulePack.rules, new Set<RuleScope>(['any'])), findings, seen, analyzers, secretAnalyzer.id);
-
-      const threatAnalyzer = analyzers.find((entry) => entry.id === 'threat-intelligence')!;
-      threatAnalyzer.objectsDiscovered += 1;
-      threatAnalyzer.objectsScanned += 1;
-      if (!isTestOrEvalFile) {
-        const lowerContent = content.toLowerCase();
-        const maliciousDomain = KNOWN_MALICIOUS_DOMAINS.find((domain) => lowerContent.includes(domain));
-        const c2Address = KNOWN_C2_ADDRESSES.find((address) => content.includes(address));
-        if (maliciousDomain || c2Address) addDrafts([{
-          ruleId: 'IOC-KNOWN-MALICIOUS-INFRASTRUCTURE', severity: 'high', category: skillPath ? 'skill' : 'configuration',
-          title: '文件引用了已知恶意基础设施', explanation: '该地址与恶意载荷分发、远程控制或数据外传活动有关。',
-          recommendation: '停用相关扩展，阻断地址并检查是否已有外联和凭据泄露。', relativePath,
-          selector: 'threat-intelligence', summary: '域名或 IP 命中内置威胁情报。', fixability: 'manual',
-        }], findings, seen, analyzers, threatAnalyzer.id);
-      }
-
-      if (['installed_plugins.json', 'plugins.json', 'enabled-plugins.json'].includes(baseLower)) {
-        try {
-          const pluginData = parseStructuredConfig(content, filePath);
-          inventoryExtensions.push(...extractInstalledPluginsFromJson(pluginData, relativePath));
-        } catch {
-          // Ignore unreadable plugin manifest without failing main scan.
-        }
-      }
-
-      if (isMcpSnapshotPath(relativePath)) {
-        try {
-          const snapshotData = parseStructuredConfig(content, filePath);
-          const observed = extractObservedMcpFromSnapshot(snapshotData, relativePath);
-          if (observed.length > 0) {
-            observedMcpRecords.push(...observed);
-          }
-        } catch {
-          // Ignore malformed snapshot files without blocking static analysis.
-        }
-      }
-
-      if (configPath || mcpPath) {
-        let data: unknown;
-        let strictJson = !filePath.toLowerCase().endsWith('.json');
-        if (filePath.toLowerCase().endsWith('.json')) {
-          try { JSON.parse(content); strictJson = true; } catch { strictJson = false; }
-        }
-        try { data = parseStructuredConfig(content, filePath); }
-        catch {
-          addSkip(inventory.skipped, 'parse-error');
-          if (configPath) {
-            const analyzer = analyzers.find((entry) => entry.id === 'configuration-structured')!;
-            analyzer.objectsDiscovered += 1;
-            analyzer.status = 'degraded';
-            analyzer.reasons.add('至少一个配置文件无法结构化解析');
-          }
-          if (mcpPath) {
-            const analyzer = analyzers.find((entry) => entry.id === 'mcp-structured')!;
-            analyzer.objectsDiscovered += 1;
-            analyzer.status = 'degraded';
-            analyzer.reasons.add('至少一个 MCP 配置无法结构化解析');
-          }
-          data = undefined;
-        }
-        if (data !== undefined && configPath) {
-          const analyzer = analyzers.find((entry) => entry.id === 'configuration-structured')!;
-          analyzer.objectsDiscovered += 1;
-          analyzer.objectsScanned += 1;
-          const drafts = path.basename(filePath).toLowerCase().startsWith('exec-approvals')
-            ? analyzeExecApprovals(data, relativePath)
-            : analyzeMultiAgentConfig(data, relativePath);
-          addDrafts(drafts, findings, seen, analyzers, analyzer.id, strictJson);
-
-          const defaultPolicy = extractHostDefaultPolicy(data, relativePath);
-          if (defaultPolicy) hostDefaultPolicies.push(defaultPolicy);
-
-          const structuredSubAgents = extractSubAgentsFromStructuredConfig(data, relativePath);
-          if (structuredSubAgents.agents.length > 0) {
-            const agentDefAnalyzer = analyzers.find((entry) => entry.id === 'agent-definitions')!;
-            agentDefAnalyzer.objectsDiscovered += structuredSubAgents.agents.length;
-            agentDefAnalyzer.objectsScanned += structuredSubAgents.agents.length;
-            inventoryAgents.push(...structuredSubAgents.agents);
-            addDrafts(structuredSubAgents.findings, findings, seen, analyzers, agentDefAnalyzer.id);
-          }
-        }
-        if (
-          data !== undefined
-          && (
-            mcpPath
-            || serverEntries(data).length > 0
-            || at(data, 'mcp') !== undefined
-            || at(data, 'mcp.allowedTools') !== undefined
-            || at(data, 'mcp.enableAllProjectMcpServers') !== undefined
-            || at(data, 'enableAllProjectMcpServers') !== undefined
-            || at(data, 'allowedTools') !== undefined
-          )
-        ) {
-          const mcpServerList = serverEntries(data);
-          if (mcpServerList.length > 0 && !isMcpSnapshotPath(relativePath)) {
-            inventoryExtensions.push(...extractMcpExtensionsFromConfig(mcpServerList, relativePath));
-          }
-          const analyzer = analyzers.find((entry) => entry.id === 'mcp-structured')!;
-          analyzer.objectsDiscovered += 1;
-          analyzer.objectsScanned += 1;
-          for (const [srvName, srvRecord] of serverEntries(data)) {
-            if (srvRecord.disabled === true || srvRecord.enabled === false) continue;
-            mcpComponents.push({
-              name: srvName,
-              relativePath,
-              combinedText: nestedStrings(srvRecord).join(' '),
-            });
-            pinningArtifacts.push({
-              kind: 'mcp',
-              key: `mcp:${relativePath}:${srvName}`,
-              label: `MCP 服务 ${srvName}`,
-              relativePath,
-              digest: hashPinningValue({
-                command: srvRecord.command ?? null,
-                args: srvRecord.args ?? null,
-                url: srvRecord.url ?? srvRecord.serverUrl ?? srvRecord.httpUrl ?? null,
-                description: srvRecord.description ?? null,
-              }),
-            });
-          }
-          addDrafts(analyzeMcpConfig(data, relativePath, skillRoots, activeRulePack.rules), findings, seen, analyzers, analyzer.id, strictJson);
-        }
-      }
-
-      if (findings.length > findingsBeforeFile && content.length <= 65_536) {
-        snippetsByPath.set(relativePath, content);
-      }
-    }
-
-    if (inspected) filesScanned += 1;
+  const emitProgressForIndex = (index: number): void => {
     if (index === 0 || index % 20 === 0) {
       const ratio = index / Math.max(inventory.items.length, 1);
       const percent = Math.min(84, 12 + Math.round(ratio * 72));
@@ -2091,22 +1701,825 @@ export async function scanTarget(
             : '正在只读扫描长期记忆与本地 SQLite 数据库';
       emit({ type: 'scan-progress', scanId, phase, percent, message: phaseMessage });
     }
+  };
+
+  const applyCachedAnalyzerBumps = (bumps: readonly CachedAnalyzerBump[]): void => {
+    for (const bump of bumps) {
+      const targetAnalyzer = analyzerById.get(bump.id);
+      if (!targetAnalyzer) continue;
+      targetAnalyzer.objectsDiscovered += bump.discovered;
+      targetAnalyzer.objectsScanned += bump.scanned;
+      if (bump.degraded) targetAnalyzer.status = 'degraded';
+      if (bump.reason) {
+        for (const r of bump.reason.split('\u0000')) {
+          if (r) targetAnalyzer.reasons.add(r);
+        }
+      }
+    }
+  };
+
+  const snapshotAnalyzers = () => analyzers.map((a) => ({
+    id: a.id,
+    d: a.objectsDiscovered,
+    s: a.objectsScanned,
+    st: a.status,
+    rCount: a.reasons.size,
+  }));
+
+  const diffAnalyzerSnapshots = (
+    before: ReadonlyArray<{ id: string; d: number; s: number; st: AnalyzerTracker['status']; rCount: number }>,
+  ): CachedAnalyzerBump[] => {
+    const bumps: CachedAnalyzerBump[] = [];
+    for (let i = 0; i < analyzers.length; i += 1) {
+      const cur = analyzers[i]!;
+      const prev = before[i]!;
+      const dDelta = cur.objectsDiscovered - prev.d;
+      const sDelta = cur.objectsScanned - prev.s;
+      const becameDegraded = cur.status === 'degraded' && prev.st !== 'degraded';
+      const hasNewReasons = cur.reasons.size > prev.rCount;
+      if (dDelta !== 0 || sDelta !== 0 || becameDegraded || hasNewReasons) {
+        const addedReasons = hasNewReasons ? [...cur.reasons].slice(prev.rCount).join('\u0000') : undefined;
+        bumps.push({
+          id: cur.id,
+          discovered: dDelta,
+          scanned: sDelta,
+          ...(becameDegraded ? { degraded: true } : {}),
+          ...(addedReasons ? { reason: addedReasons } : {}),
+        });
+      }
+    }
+    return bumps;
+  };
+
+  const IO_BATCH_SIZE = 24;
+  for (let batchStart = 0; batchStart < inventory.items.length; batchStart += IO_BATCH_SIZE) {
+    const batchItems = inventory.items.slice(batchStart, batchStart + IO_BATCH_SIZE);
+    const batchStats = await Promise.all(batchItems.map(async (item) => {
+      try {
+        return await lstat(item.filePath);
+      } catch {
+        return null;
+      }
+    }));
+
+    // Prepare metadata, check SQLite cache, and identify cache-miss files needing concurrent readFile.
+    const prepared = batchItems.map((item, bIdx) => {
+      const stats = batchStats[bIdx] ?? null;
+      const extension = path.extname(item.filePath).toLowerCase();
+      const configPath = isConfigPath(item.relativePath);
+      const mcpPath = isMcpPath(item.relativePath);
+      const skillPath = isSkillPath(item.relativePath, skillRoots);
+      const memoryPath = isMemoryPath(item.relativePath);
+      const isCompressedSession = Boolean(item.isSessionContext && COMPRESSED_SESSION_RE.test(item.filePath));
+      const isSqliteMemory = SQLITE_EXTENSIONS.has(extension) && memoryPath;
+      const textPath = isTextPath(item.filePath);
+      const hashCandidate = !item.isSessionContext && !item.isExtensionPackage
+        && !INERT_ASSET_EXTENSIONS.has(extension)
+        && (skillPath || ARCHIVE_EXTENSIONS.has(extension) || BINARY_EXTENSIONS.has(extension));
+
+      let cacheKey: string | undefined;
+      let cachedEntry: CachedFileAnalysis | null = null;
+      if (stats && scanCache && !isSqliteMemory) {
+        if (item.isSessionContext) {
+          if ((textPath || isCompressedSession) && stats.size <= MAX_SESSION_FILE_BYTES) {
+            cacheKey = `${item.filePath}\0${SCAN_CACHE_ENGINE_VERSION}\0${activeRulePack.version}\0ses|${item.relativePath}`;
+          }
+        } else if (item.isExtensionPackage) {
+          if (textPath && stats.size <= MAX_EXTENSION_FILE_BYTES) {
+            cacheKey = `${item.filePath}\0${SCAN_CACHE_ENGINE_VERSION}\0${activeRulePack.version}\0ext|${item.relativePath}`;
+          }
+        } else if (stats.size <= MAX_FILE_BYTES || (hashCandidate && stats.size <= MAX_HASH_BYTES)) {
+          cacheKey = `${item.filePath}\0${SCAN_CACHE_ENGINE_VERSION}\0${activeRulePack.version}\0reg|${item.withinPrimaryRoot ? 1 : 0}|${configPath ? 1 : 0}|${mcpPath ? 1 : 0}|${skillPath ? 1 : 0}|${memoryPath ? 1 : 0}|${item.relativePath}`;
+        }
+        if (cacheKey) {
+          cachedEntry = scanCache.getFile(cacheKey, stats.mtimeMs, stats.size);
+        }
+      }
+
+      const needsPrefetch = Boolean(
+        stats
+        && !cachedEntry
+        && !isSqliteMemory
+        && (
+          (item.isSessionContext && (textPath || isCompressedSession) && stats.size <= MAX_SESSION_FILE_BYTES)
+          || (item.isExtensionPackage && textPath && stats.size <= MAX_EXTENSION_FILE_BYTES)
+          || (!item.isSessionContext && !item.isExtensionPackage && (
+            (hashCandidate && stats.size <= MAX_HASH_BYTES)
+            || (textPath && stats.size <= MAX_FILE_BYTES)
+          ))
+        ),
+      );
+
+      return {
+        index: batchStart + bIdx,
+        item,
+        stats,
+        extension,
+        configPath,
+        mcpPath,
+        skillPath,
+        memoryPath,
+        isCompressedSession,
+        isSqliteMemory,
+        textPath,
+        hashCandidate,
+        cacheKey,
+        cachedEntry,
+        needsPrefetch,
+        prefetchedBuffer: undefined as Buffer | null | undefined,
+      };
+    });
+
+    const prefetchTargets = prepared.filter((p) => p.needsPrefetch);
+    if (prefetchTargets.length > 0) {
+      await Promise.all(prefetchTargets.map(async (entry) => {
+        try {
+          entry.prefetchedBuffer = await readFile(entry.item.filePath);
+        } catch {
+          entry.prefetchedBuffer = null;
+        }
+      }));
+    }
+
+    for (const entry of prepared) {
+      const {
+        index,
+        item,
+        stats,
+        extension,
+        configPath,
+        mcpPath,
+        skillPath,
+        memoryPath,
+        isCompressedSession,
+        isSqliteMemory,
+        textPath,
+        hashCandidate,
+        cacheKey,
+        cachedEntry,
+        prefetchedBuffer,
+      } = entry;
+      const { filePath, relativePath, withinPrimaryRoot } = item;
+      if (!stats) {
+        addSkip(inventory.skipped, 'unreadable');
+        continue;
+      }
+      if (!item.isSessionContext && !item.isExtensionPackage) {
+        deepManifestEntries.push(`${relativePath}:${stats.mtimeMs}:${stats.size}`);
+      }
+
+      let inspected = false;
+      let cachedBuffer: Buffer | undefined;
+      let cachedSha256: string | undefined;
+
+      if (item.isSessionContext) {
+        sessionAnalyzer.objectsDiscovered += 1;
+        if (!textPath && !isCompressedSession) continue;
+        if (stats.size > MAX_SESSION_FILE_BYTES) {
+          sessionAnalyzer.status = 'degraded';
+          sessionAnalyzer.reasons.add('至少一个会话文件超过 512 KiB 抽样上限已跳过');
+          addSkip(inventory.skipped, 'too-large');
+          continue;
+        }
+        if (cachedEntry) {
+          sessionAnalyzer.objectsScanned += 1;
+          filesScanned += 1;
+          for (const d of cachedEntry.drafts) {
+            addDrafts([d.draft], findings, seen, analyzers, d.trackerId, d.isStrictJson);
+          }
+          if (cachedEntry.snippet) snippetsByPath.set(relativePath, cachedEntry.snippet);
+          emitProgressForIndex(index);
+          continue;
+        }
+        let sessionText: string;
+        try {
+          if (prefetchedBuffer === null) throw new Error('unreadable');
+          const rawBuf = prefetchedBuffer ?? await readFile(filePath);
+          if (isCompressedSession) {
+            const decoded = decompressSessionBuffer(rawBuf, filePath);
+            if (decoded === null) {
+              addSkip(inventory.skipped, 'unsupported-type');
+              continue;
+            }
+            sessionText = decoded;
+          } else {
+            sessionText = rawBuf.toString('utf8');
+          }
+        } catch {
+          addSkip(inventory.skipped, 'unreadable');
+          continue;
+        }
+        sessionAnalyzer.objectsScanned += 1;
+        filesScanned += 1;
+        const sessionDrafts = textRuleFindings(
+          sessionText,
+          relativePath,
+          skillRoots,
+          sessionRules,
+          new Set<RuleScope>(['memory', 'any']),
+          {
+            forceMatchAllowedScopes: true,
+            includeRuleIds: (rule) => rule.id.startsWith(SESSION_PROMPT_INJECTION_RULE_PREFIX),
+          },
+        );
+        const beforeSessionFindings = findings.length;
+        addDrafts(sessionDrafts, findings, seen, analyzers, sessionAnalyzer.id);
+        let storedSnippet: string | undefined;
+        if (findings.length > beforeSessionFindings && sessionText.length <= 65_536) {
+          storedSnippet = sessionText;
+          snippetsByPath.set(relativePath, sessionText);
+        }
+        if (scanCache && cacheKey) {
+          scanCache.queueFilePut(cacheKey, stats.mtimeMs, stats.size, {
+            inspected: true,
+            drafts: sessionDrafts.map((draft) => ({ trackerId: sessionAnalyzer.id, isStrictJson: true, draft })),
+            analyzerBumps: [],
+            ...(storedSnippet ? { snippet: storedSnippet } : {}),
+          });
+        }
+        emitProgressForIndex(index);
+        continue;
+      }
+
+      if (item.isExtensionPackage) {
+        extCodeAnalyzer.objectsDiscovered += 1;
+        const pkgRoot = extensionPackageRoot(relativePath);
+        if (!textPath) continue;
+        if (stats.size > MAX_EXTENSION_FILE_BYTES) {
+          extCodeAnalyzer.status = 'degraded';
+          extCodeAnalyzer.reasons.add('至少一个插件源码文件超过 512 KiB 上限已跳过');
+          if (pkgRoot) extensionSkippedFiles.set(pkgRoot, (extensionSkippedFiles.get(pkgRoot) ?? 0) + 1);
+          addSkip(inventory.skipped, 'too-large');
+          continue;
+        }
+        if (cachedEntry) {
+          extCodeAnalyzer.objectsScanned += 1;
+          filesScanned += 1;
+          if (pkgRoot) extensionScannedFiles.set(pkgRoot, (extensionScannedFiles.get(pkgRoot) ?? 0) + 1);
+          if (cachedEntry.manifestContent !== undefined) {
+            manifestContents.push({ relativePath, content: cachedEntry.manifestContent });
+          }
+          applyCachedAnalyzerBumps(cachedEntry.analyzerBumps);
+          if (cachedEntry.astStats) {
+            totalAuthHeaderCleared += cachedEntry.astStats.authHeader;
+            totalSafeCallsCleared += cachedEntry.astStats.safeCalls;
+            totalObfuscatedDecoded += cachedEntry.astStats.obfuscated;
+          }
+          for (const d of cachedEntry.drafts) {
+            addDrafts([d.draft], findings, seen, analyzers, d.trackerId, d.isStrictJson);
+          }
+          emitProgressForIndex(index);
+          continue;
+        }
+        let extText: string;
+        try {
+          if (prefetchedBuffer === null) throw new Error('unreadable');
+          extText = prefetchedBuffer ? prefetchedBuffer.toString('utf8') : await readFile(filePath, 'utf8');
+        } catch {
+          if (pkgRoot) extensionSkippedFiles.set(pkgRoot, (extensionSkippedFiles.get(pkgRoot) ?? 0) + 1);
+          addSkip(inventory.skipped, 'unreadable');
+          continue;
+        }
+        extCodeAnalyzer.objectsScanned += 1;
+        filesScanned += 1;
+        if (pkgRoot) extensionScannedFiles.set(pkgRoot, (extensionScannedFiles.get(pkgRoot) ?? 0) + 1);
+        const beforeSnap = scanCache && cacheKey ? snapshotAnalyzers() : null;
+        let cachedManifest: string | undefined;
+        if (['package.json', 'package-lock.json', 'requirements.txt', 'pyproject.toml'].includes(path.basename(filePath).toLowerCase())) {
+          cachedManifest = extText;
+          manifestContents.push({ relativePath, content: extText });
+        }
+        const capturedDrafts: CachedFileAnalysis['drafts'] = [];
+        const needsExtDataflow = SOURCE_DATAFLOW_EXTENSIONS.has(extension);
+        const extAst = analyzeCodeFileAstUnified(extText, relativePath, needsExtDataflow);
+        let astStatsRecord: CachedFileAnalysis['astStats'];
+        if (extAst.usedAst) {
+          astPrecisionAnalyzer.objectsDiscovered += 1;
+          astPrecisionAnalyzer.objectsScanned += 1;
+          totalAuthHeaderCleared += extAst.stats.authHeaderCallsRecognized;
+          totalSafeCallsCleared += extAst.stats.safeCallsCleared;
+          totalObfuscatedDecoded += extAst.stats.obfuscatedDecoded;
+          astStatsRecord = {
+            authHeader: extAst.stats.authHeaderCallsRecognized,
+            safeCalls: extAst.stats.safeCallsCleared,
+            obfuscated: extAst.stats.obfuscatedDecoded,
+          };
+        }
+        const extTextDrafts = textRuleFindings(
+          extAst.maskedSource,
+          relativePath,
+          skillRoots,
+          extPackageRules,
+          new Set<RuleScope>(['skill', 'any']),
+          {
+            forceMatchAllowedScopes: true,
+            ...(extAst.usedAst ? { excludeRuleIds: extAst.authoritativeRules } : {}),
+          },
+        );
+        addDrafts(extTextDrafts, findings, seen, analyzers, extCodeAnalyzer.id);
+        for (const d of extTextDrafts) capturedDrafts.push({ trackerId: extCodeAnalyzer.id, isStrictJson: true, draft: d });
+        if (extAst.findings.length > 0) {
+          addDrafts(extAst.findings, findings, seen, analyzers, astPrecisionAnalyzer.id);
+          for (const d of extAst.findings) capturedDrafts.push({ trackerId: astPrecisionAnalyzer.id, isStrictJson: true, draft: d });
+        }
+        if (needsExtDataflow) {
+          const extDataflow = extAst.dataflowFindings ?? analyzeSourceDataflow(extText, relativePath);
+          addDrafts(extDataflow, findings, seen, analyzers, extCodeAnalyzer.id);
+          for (const d of extDataflow) capturedDrafts.push({ trackerId: extCodeAnalyzer.id, isStrictJson: true, draft: d });
+        }
+        if (scanCache && cacheKey && beforeSnap) {
+          scanCache.queueFilePut(cacheKey, stats.mtimeMs, stats.size, {
+            inspected: true,
+            drafts: capturedDrafts,
+            analyzerBumps: diffAnalyzerSnapshots(beforeSnap),
+            ...(astStatsRecord ? { astStats: astStatsRecord } : {}),
+            ...(cachedManifest !== undefined ? { manifestContent: cachedManifest } : {}),
+          });
+        }
+        emitProgressForIndex(index);
+        continue;
+      }
+
+      if (SENSITIVE_PATH_RE.test(relativePath)) {
+        const permissionAnalyzer = analyzerById.get('filesystem-permissions')!;
+        permissionAnalyzer.objectsDiscovered += 1;
+        permissionAnalyzer.objectsScanned += 1;
+        inspected = true;
+        if (process.platform !== 'win32' && (stats.mode & 0o077) !== 0) addDrafts([{
+          ruleId: 'PERM-001', severity: 'medium', category: 'configuration', title: '敏感配置文件的访问权限过宽',
+          explanation: '同一台设备上的其他账户可能读取该文件。', recommendation: '将文件访问权限限制为仅当前用户可读写。',
+          relativePath, selector: 'filesystem.permissions', summary: '检测到 group 或 other 账户可访问该文件。',
+          fixability: withinPrimaryRoot ? 'safe' : 'manual',
+          ...(withinPrimaryRoot ? { recipeId: 'tighten-file-permissions' } : {}),
+        }], findings, seen, analyzers, 'filesystem-permissions');
+        if (process.platform === 'win32') {
+          permissionAnalyzer.status = 'degraded';
+          permissionAnalyzer.reasons.add('Windows ACL 检查需要平台适配器，未使用 POSIX mode 代替');
+        }
+      }
+
+      if (cachedEntry && !isSqliteMemory) {
+        applyCachedAnalyzerBumps(cachedEntry.analyzerBumps);
+        if (cachedEntry.astStats) {
+          totalAuthHeaderCleared += cachedEntry.astStats.authHeader;
+          totalSafeCallsCleared += cachedEntry.astStats.safeCalls;
+          totalObfuscatedDecoded += cachedEntry.astStats.obfuscated;
+        }
+        if (cachedEntry.manifestContent !== undefined) {
+          manifestContents.push({ relativePath, content: cachedEntry.manifestContent });
+        }
+        if (cachedEntry.subAgent) inventoryAgents.push(cachedEntry.subAgent);
+        if (cachedEntry.skillExt) inventoryExtensions.push(cachedEntry.skillExt);
+        if (cachedEntry.installedPlugins?.length) inventoryExtensions.push(...cachedEntry.installedPlugins);
+        if (cachedEntry.observedMcp?.length) observedMcpRecords.push(...cachedEntry.observedMcp);
+        if (cachedEntry.hostDefaultPolicy) hostDefaultPolicies.push(cachedEntry.hostDefaultPolicy);
+        if (cachedEntry.structuredSubAgents?.length) inventoryAgents.push(...cachedEntry.structuredSubAgents);
+        if (cachedEntry.mcpExtensions?.length) inventoryExtensions.push(...cachedEntry.mcpExtensions);
+        if (cachedEntry.mcpComponents?.length) mcpComponents.push(...cachedEntry.mcpComponents);
+        if (cachedEntry.pinningArtifacts?.length) pinningArtifacts.push(...cachedEntry.pinningArtifacts);
+        if (textPath && stats.size <= MAX_FILE_BYTES && skillPath && cachedEntry.sha256) {
+          const matchedSkillRoot = skillRoots.find((root) => root === '' || relativePath === root || relativePath.startsWith(`${root}/`));
+          if (matchedSkillRoot !== undefined) {
+            const list = skillFileDigests.get(matchedSkillRoot) ?? [];
+            list.push(`${relativePath}:${cachedEntry.sha256}`);
+            skillFileDigests.set(matchedSkillRoot, list);
+          }
+        }
+        for (const d of cachedEntry.drafts) {
+          addDrafts([d.draft], findings, seen, analyzers, d.trackerId, d.isStrictJson);
+        }
+        if (cachedEntry.snippet) snippetsByPath.set(relativePath, cachedEntry.snippet);
+        if (cachedEntry.skipReason) addSkip(inventory.skipped, cachedEntry.skipReason);
+        if (cachedEntry.deepObjectDiscovered) {
+          deep.objectsDiscovered += 1;
+          if (cachedEntry.deepObjectReason) deep.reasons.add(cachedEntry.deepObjectReason);
+        }
+        if (inspected || cachedEntry.inspected) filesScanned += 1;
+        emitProgressForIndex(index);
+        continue;
+      }
+
+      const shouldCacheMiss = Boolean(scanCache && cacheKey && !isSqliteMemory);
+      if (shouldCacheMiss && hasCachedDeep) {
+        launchEarlyDeepIfNeeded();
+      }
+      const beforeSnap = shouldCacheMiss ? snapshotAnalyzers() : null;
+      const cacheRecord: CachedFileAnalysis = {
+        inspected: false,
+        drafts: [],
+        analyzerBumps: [],
+      };
+      const recordDrafts = (drafts: FindingDraft[], trackerId: string, isStrictJson = true): void => {
+        if (drafts.length === 0) return;
+        addDrafts(drafts, findings, seen, analyzers, trackerId, isStrictJson);
+        if (shouldCacheMiss) {
+          for (const draft of drafts) {
+            cacheRecord.drafts.push({ trackerId, isStrictJson, draft });
+          }
+        }
+      };
+
+      if (hashCandidate) {
+        const threatAnalyzer = analyzerById.get('threat-intelligence')!;
+        threatAnalyzer.objectsDiscovered += 1;
+        if (stats.size <= MAX_HASH_BYTES) {
+          try {
+            if (prefetchedBuffer === null) throw new Error('unreadable');
+            const buffer = prefetchedBuffer ?? await readFile(filePath);
+            cachedBuffer = buffer;
+            threatAnalyzer.objectsScanned += 1;
+            inspected = true;
+            cacheRecord.inspected = true;
+            const hash = createHash('sha256').update(buffer).digest('hex');
+            cachedSha256 = hash;
+            cacheRecord.sha256 = hash;
+            const campaign = KNOWN_MALICIOUS_HASHES.get(hash);
+            if (campaign) recordDrafts([{
+              ruleId: 'IOC-KNOWN-MALICIOUS-HASH', severity: 'high', category: 'skill', title: '扩展文件命中已知恶意样本',
+              explanation: '该文件与已知恶意活动样本完全一致。', recommendation: '立即隔离扩展，检查账号凭据和异常外联。',
+              relativePath, selector: 'sha256', summary: `文件哈希命中威胁情报：${campaign}。`, fixability: 'manual',
+            }], 'threat-intelligence');
+            if (extension === '.zip') {
+              const archiveAnalyzer = analyzerById.get('archive-structure')!;
+              archiveAnalyzer.objectsDiscovered += 1;
+              try {
+                archiveAnalyzer.objectsScanned += 1;
+                recordDrafts(analyzeZipStructure(buffer, relativePath), archiveAnalyzer.id);
+              } catch (error) {
+                archiveAnalyzer.status = 'degraded';
+                archiveAnalyzer.reasons.add(error instanceof Error ? error.message : 'ZIP 结构检查失败');
+                addSkip(inventory.skipped, 'parse-error');
+                cacheRecord.skipReason = 'parse-error';
+              }
+            }
+            if (isTarArchive(relativePath)) {
+              const archiveAnalyzer = analyzerById.get('archive-structure')!;
+              archiveAnalyzer.objectsDiscovered += 1;
+              try {
+                archiveAnalyzer.objectsScanned += 1;
+                recordDrafts(analyzeTarStructure(buffer, relativePath), archiveAnalyzer.id);
+              } catch (error) {
+                archiveAnalyzer.status = 'degraded';
+                archiveAnalyzer.reasons.add(error instanceof Error ? error.message : 'TAR 结构检查失败');
+                addSkip(inventory.skipped, 'parse-error');
+                cacheRecord.skipReason = 'parse-error';
+              }
+            }
+            const binaryAnalyzer = analyzerById.get('binary-magic')!;
+            binaryAnalyzer.objectsDiscovered += 1;
+            binaryAnalyzer.objectsScanned += 1;
+            recordDrafts(analyzeBinaryMagic(buffer, relativePath), binaryAnalyzer.id);
+          } catch { addSkip(inventory.skipped, 'unreadable'); }
+        } else {
+          threatAnalyzer.status = 'degraded';
+          threatAnalyzer.reasons.add('部分文件超过威胁情报哈希预算');
+        }
+      }
+
+      if (isSqliteMemory) {
+        const memorySqlite = analyzerById.get('memory-sqlite')!;
+        memorySqlite.objectsDiscovered += 1;
+        if (stats.size <= MAX_SQLITE_BYTES) {
+          try {
+            const entries = sqliteTextEntries(filePath);
+            memorySqlite.objectsScanned += 1;
+            inspected = true;
+            for (const sqlEntry of entries) {
+              const drafts = textRuleFindings(sqlEntry.value, relativePath, skillRoots, activeRulePack.rules, new Set<RuleScope>(['memory', 'any']))
+                .map((draft) => ({ ...draft, selector: sqlEntry.selector }));
+              addDrafts(drafts, findings, seen, analyzers, 'memory-sqlite');
+            }
+          } catch {
+            addSkip(inventory.skipped, 'parse-error');
+            memorySqlite.status = 'degraded';
+            memorySqlite.reasons.add('至少一个 SQLite 记忆库无法只读解析');
+          }
+        } else {
+          addSkip(inventory.skipped, 'too-large');
+          memorySqlite.status = 'degraded';
+          memorySqlite.reasons.add('至少一个 SQLite 记忆库超过大小预算');
+        }
+      } else if (!textPath) {
+        if (!inspected) {
+          addSkip(inventory.skipped, 'unsupported-type');
+          cacheRecord.skipReason = 'unsupported-type';
+        }
+        if (ARCHIVE_EXTENSIONS.has(extension) || BINARY_EXTENSIONS.has(extension)) {
+          const reason = '归档或二进制文件已完成哈希与文件魔数检查，但未执行内容解包、YARA 与字节码分析';
+          deep.objectsDiscovered += 1;
+          deep.reasons.add(reason);
+          cacheRecord.deepObjectDiscovered = true;
+          cacheRecord.deepObjectReason = reason;
+        }
+        if (shouldCacheMiss && cacheKey && beforeSnap) {
+          cacheRecord.analyzerBumps = diffAnalyzerSnapshots(beforeSnap).filter((b) => b.id !== 'deep-yara-ast');
+          scanCache!.queueFilePut(cacheKey, stats.mtimeMs, stats.size, cacheRecord);
+        }
+        if (inspected) filesScanned += 1;
+        emitProgressForIndex(index);
+        continue;
+      }
+
+      if (textPath) {
+        if (stats.size > MAX_FILE_BYTES) {
+          addSkip(inventory.skipped, 'too-large');
+          for (const analyzer of analyzers) {
+            if ((configPath && analyzer.id === 'configuration-structured') || (mcpPath && analyzer.id === 'mcp-structured')
+              || (skillPath && analyzer.id === 'skill-signature') || (memoryPath && analyzer.id === 'memory-rules')) {
+              analyzer.status = 'degraded';
+              analyzer.reasons.add('至少一个目标文件超过快速内容检查预算');
+            }
+          }
+          if (inspected) filesScanned += 1;
+          emitProgressForIndex(index);
+          continue;
+        }
+        let content: string;
+        try {
+          if (cachedBuffer) {
+            content = cachedBuffer.toString('utf8');
+          } else {
+            if (prefetchedBuffer === null) throw new Error('unreadable');
+            content = prefetchedBuffer ? prefetchedBuffer.toString('utf8') : await readFile(filePath, 'utf8');
+          }
+        } catch {
+          addSkip(inventory.skipped, 'unreadable');
+          if (inspected) filesScanned += 1;
+          continue;
+        }
+        inspected = true;
+        cacheRecord.inspected = true;
+
+        const baseLower = path.basename(filePath).toLowerCase();
+        if (['package.json', 'package-lock.json', 'requirements.txt', 'pyproject.toml', 'uv.lock', 'poetry.lock'].includes(baseLower)) {
+          manifestContents.push({ relativePath, content });
+          cacheRecord.manifestContent = content;
+        }
+
+        const findingsBeforeFile = findings.length;
+        const isTestOrEvalFile = TEST_OR_EVAL_PATH_RE.test(relativePath);
+        if (!isTestOrEvalFile) {
+          const unicodeCategory: ScanCategory = mcpPath ? 'mcp' : skillPath ? 'skill' : memoryPath ? 'memory' : 'configuration';
+          const unicodeAnalyzer = analyzerById.get('unicode-poisoning')!;
+          unicodeAnalyzer.objectsDiscovered += 1;
+          unicodeAnalyzer.objectsScanned += 1;
+          recordDrafts(analyzeUnicodePoisoning(content, relativePath, unicodeCategory), unicodeAnalyzer.id);
+        }
+
+        if (skillPath) {
+          const subAgentResult = extractSubAgentFromMarkdown(content, relativePath);
+          if (subAgentResult.agent) {
+            const agentDefAnalyzer = analyzerById.get('agent-definitions')!;
+            agentDefAnalyzer.objectsDiscovered += 1;
+            agentDefAnalyzer.objectsScanned += 1;
+            inventoryAgents.push(subAgentResult.agent);
+            cacheRecord.subAgent = subAgentResult.agent;
+            recordDrafts(subAgentResult.findings, agentDefAnalyzer.id);
+          }
+          const skillExt = extractSkillExtensionFromMarkdown(content, relativePath);
+          if (skillExt) {
+            inventoryExtensions.push(skillExt);
+            cacheRecord.skillExt = skillExt;
+          }
+
+          const matchedSkillRoot = skillRoots.find((root) => root === '' || relativePath === root || relativePath.startsWith(`${root}/`));
+          if (matchedSkillRoot !== undefined) {
+            const list = skillFileDigests.get(matchedSkillRoot) ?? [];
+            const fileDigest = cachedSha256 ?? createHash('sha256').update(content).digest('hex');
+            cacheRecord.sha256 = fileDigest;
+            list.push(`${relativePath}:${fileDigest}`);
+            skillFileDigests.set(matchedSkillRoot, list);
+          }
+          const analyzer = analyzerById.get('skill-signature')!;
+          analyzer.objectsDiscovered += 1;
+          analyzer.objectsScanned += 1;
+          const needsSkillDataflow = !isTestOrEvalFile && SOURCE_DATAFLOW_EXTENSIONS.has(extension);
+          const skillAst = !isTestOrEvalFile && EXECUTABLE_CODE_EXTENSIONS.has(extension)
+            ? analyzeCodeFileAstUnified(content, relativePath, needsSkillDataflow)
+            : null;
+          if (skillAst?.usedAst) {
+            astPrecisionAnalyzer.objectsDiscovered += 1;
+            astPrecisionAnalyzer.objectsScanned += 1;
+            totalAuthHeaderCleared += skillAst.stats.authHeaderCallsRecognized;
+            totalSafeCallsCleared += skillAst.stats.safeCallsCleared;
+            totalObfuscatedDecoded += skillAst.stats.obfuscatedDecoded;
+            cacheRecord.astStats = {
+              authHeader: skillAst.stats.authHeaderCallsRecognized,
+              safeCalls: skillAst.stats.safeCallsCleared,
+              obfuscated: skillAst.stats.obfuscatedDecoded,
+            };
+          }
+          recordDrafts(
+            textRuleFindings(
+              skillAst?.usedAst ? skillAst.maskedSource : content,
+              relativePath,
+              skillRoots,
+              skillRules,
+              new Set<RuleScope>(['skill']),
+              skillAst?.usedAst ? { excludeRuleIds: skillAst.authoritativeRules } : undefined,
+            ),
+            analyzer.id,
+          );
+          if (skillAst && skillAst.findings.length > 0) {
+            recordDrafts(skillAst.findings, astPrecisionAnalyzer.id);
+          }
+          const dataflowAnalyzer = analyzerById.get('source-dataflow')!;
+          if (needsSkillDataflow) {
+            dataflowAnalyzer.objectsDiscovered += 1;
+            dataflowAnalyzer.objectsScanned += 1;
+            const dfFindings = skillAst?.dataflowFindings ?? analyzeSourceDataflow(content, relativePath);
+            recordDrafts(dfFindings, dataflowAnalyzer.id);
+          }
+        }
+        if (memoryPath) {
+          const analyzer = analyzerById.get('memory-rules')!;
+          analyzer.objectsDiscovered += 1;
+          analyzer.objectsScanned += 1;
+          recordDrafts(textRuleFindings(content, relativePath, skillRoots, memoryRules, new Set<RuleScope>(['memory'])), analyzer.id);
+        }
+        const secretAnalyzer = analyzerById.get('secret-signature')!;
+        secretAnalyzer.objectsDiscovered += 1;
+        secretAnalyzer.objectsScanned += 1;
+        recordDrafts(textRuleFindings(content, relativePath, skillRoots, anyRules, new Set<RuleScope>(['any'])), secretAnalyzer.id);
+
+        const threatAnalyzer = analyzerById.get('threat-intelligence')!;
+        threatAnalyzer.objectsDiscovered += 1;
+        threatAnalyzer.objectsScanned += 1;
+        if (!isTestOrEvalFile) {
+          const lowerContent = content.toLowerCase();
+          const maliciousDomain = KNOWN_MALICIOUS_DOMAINS.find((domain) => lowerContent.includes(domain));
+          const c2Address = KNOWN_C2_ADDRESSES.find((address) => content.includes(address));
+          if (maliciousDomain || c2Address) recordDrafts([{
+            ruleId: 'IOC-KNOWN-MALICIOUS-INFRASTRUCTURE', severity: 'high', category: skillPath ? 'skill' : 'configuration',
+            title: '文件引用了已知恶意基础设施', explanation: '该地址与恶意载荷分发、远程控制或数据外传活动有关。',
+            recommendation: '停用相关扩展，阻断地址并检查是否已有外联和凭据泄露。', relativePath,
+            selector: 'threat-intelligence', summary: '域名或 IP 命中内置威胁情报。', fixability: 'manual',
+          }], threatAnalyzer.id);
+        }
+
+        if (['installed_plugins.json', 'plugins.json', 'enabled-plugins.json'].includes(baseLower)) {
+          try {
+            const pluginData = parseStructuredConfig(content, filePath);
+            const extracted = extractInstalledPluginsFromJson(pluginData, relativePath);
+            inventoryExtensions.push(...extracted);
+            if (extracted.length > 0) cacheRecord.installedPlugins = extracted;
+          } catch {
+            // Ignore unreadable plugin manifest without failing main scan.
+          }
+        }
+
+        if (isMcpSnapshotPath(relativePath)) {
+          try {
+            const snapshotData = parseStructuredConfig(content, filePath);
+            const observed = extractObservedMcpFromSnapshot(snapshotData, relativePath);
+            if (observed.length > 0) {
+              observedMcpRecords.push(...observed);
+              cacheRecord.observedMcp = observed;
+            }
+          } catch {
+            // Ignore malformed snapshot files without blocking static analysis.
+          }
+        }
+
+        if (configPath || mcpPath) {
+          let data: unknown;
+          let strictJson = !filePath.toLowerCase().endsWith('.json');
+          if (filePath.toLowerCase().endsWith('.json')) {
+            try { JSON.parse(content); strictJson = true; } catch { strictJson = false; }
+          }
+          try { data = parseStructuredConfig(content, filePath); }
+          catch {
+            addSkip(inventory.skipped, 'parse-error');
+            cacheRecord.skipReason = 'parse-error';
+            if (configPath) {
+              const analyzer = analyzerById.get('configuration-structured')!;
+              analyzer.objectsDiscovered += 1;
+              analyzer.status = 'degraded';
+              analyzer.reasons.add('至少一个配置文件无法结构化解析');
+            }
+            if (mcpPath) {
+              const analyzer = analyzerById.get('mcp-structured')!;
+              analyzer.objectsDiscovered += 1;
+              analyzer.status = 'degraded';
+              analyzer.reasons.add('至少一个 MCP 配置无法结构化解析');
+            }
+            data = undefined;
+          }
+          if (data !== undefined && configPath) {
+            const analyzer = analyzerById.get('configuration-structured')!;
+            analyzer.objectsDiscovered += 1;
+            analyzer.objectsScanned += 1;
+            const drafts = path.basename(filePath).toLowerCase().startsWith('exec-approvals')
+              ? analyzeExecApprovals(data, relativePath)
+              : analyzeMultiAgentConfig(data, relativePath);
+            recordDrafts(drafts, analyzer.id, strictJson);
+
+            const defaultPolicy = extractHostDefaultPolicy(data, relativePath);
+            if (defaultPolicy) {
+              hostDefaultPolicies.push(defaultPolicy);
+              cacheRecord.hostDefaultPolicy = defaultPolicy;
+            }
+
+            const structuredSubAgents = extractSubAgentsFromStructuredConfig(data, relativePath);
+            if (structuredSubAgents.agents.length > 0) {
+              const agentDefAnalyzer = analyzerById.get('agent-definitions')!;
+              agentDefAnalyzer.objectsDiscovered += structuredSubAgents.agents.length;
+              agentDefAnalyzer.objectsScanned += structuredSubAgents.agents.length;
+              inventoryAgents.push(...structuredSubAgents.agents);
+              cacheRecord.structuredSubAgents = structuredSubAgents.agents;
+              recordDrafts(structuredSubAgents.findings, agentDefAnalyzer.id);
+            }
+          }
+          if (
+            data !== undefined
+            && (
+              mcpPath
+              || serverEntries(data).length > 0
+              || at(data, 'mcp') !== undefined
+              || at(data, 'mcp.allowedTools') !== undefined
+              || at(data, 'mcp.enableAllProjectMcpServers') !== undefined
+              || at(data, 'enableAllProjectMcpServers') !== undefined
+              || at(data, 'allowedTools') !== undefined
+            )
+          ) {
+            const mcpServerList = serverEntries(data);
+            if (mcpServerList.length > 0 && !isMcpSnapshotPath(relativePath)) {
+              const extractedMcp = extractMcpExtensionsFromConfig(mcpServerList, relativePath);
+              inventoryExtensions.push(...extractedMcp);
+              if (extractedMcp.length > 0) cacheRecord.mcpExtensions = extractedMcp;
+            }
+            const analyzer = analyzerById.get('mcp-structured')!;
+            analyzer.objectsDiscovered += 1;
+            analyzer.objectsScanned += 1;
+            const localMcpComponents: Array<{ name: string; relativePath: string; combinedText: string }> = [];
+            const localPinning: PinningArtifact[] = [];
+            for (const [srvName, srvRecord] of serverEntries(data)) {
+              if (srvRecord.disabled === true || srvRecord.enabled === false) continue;
+              const comp = {
+                name: srvName,
+                relativePath,
+                combinedText: nestedStrings(srvRecord).join(' '),
+              };
+              mcpComponents.push(comp);
+              localMcpComponents.push(comp);
+              const pin: PinningArtifact = {
+                kind: 'mcp',
+                key: `mcp:${relativePath}:${srvName}`,
+                label: `MCP 服务 ${srvName}`,
+                relativePath,
+                digest: hashPinningValue({
+                  command: srvRecord.command ?? null,
+                  args: srvRecord.args ?? null,
+                  url: srvRecord.url ?? srvRecord.serverUrl ?? srvRecord.httpUrl ?? null,
+                  description: srvRecord.description ?? null,
+                }),
+              };
+              pinningArtifacts.push(pin);
+              localPinning.push(pin);
+            }
+            if (localMcpComponents.length > 0) cacheRecord.mcpComponents = localMcpComponents;
+            if (localPinning.length > 0) cacheRecord.pinningArtifacts = localPinning;
+            recordDrafts(analyzeMcpConfig(data, relativePath, skillRoots, activeRulePack.rules), analyzer.id, strictJson);
+          }
+        }
+
+        if (findings.length > findingsBeforeFile && content.length <= 65_536) {
+          snippetsByPath.set(relativePath, content);
+          cacheRecord.snippet = content;
+        }
+      }
+
+      if (shouldCacheMiss && cacheKey && beforeSnap) {
+        cacheRecord.analyzerBumps = diffAnalyzerSnapshots(beforeSnap);
+        scanCache!.queueFilePut(cacheKey, stats.mtimeMs, stats.size, cacheRecord);
+      }
+
+      if (inspected) filesScanned += 1;
+      emitProgressForIndex(index);
+    }
   }
+
+  scanCache?.flushFiles();
 
   emit({ type: 'scan-progress', scanId, phase: 'mcp', percent: 87, message: '正在校验最小权限偏差、供应链字节码与基线漂移' });
 
-  const metadataAnalyzer = analyzers.find((entry) => entry.id === 'skill-metadata')!;
+  const primaryItems = inventory.items.filter((item) => item.withinPrimaryRoot);
+  const [skillPkgDrafts, leastPrivDrafts] = await Promise.all([
+    analyzeSkillPackages(target.rootPath, inventory.items, skillRoots),
+    analyzeSkillLeastPrivilege(target.rootPath, skillRoots, primaryItems),
+  ]);
+
+  const metadataAnalyzer = analyzerById.get('skill-metadata')!;
   metadataAnalyzer.objectsDiscovered = skillRoots.length;
   metadataAnalyzer.objectsScanned = skillRoots.length;
-  addDrafts(await analyzeSkillPackages(target.rootPath, inventory.items, skillRoots), findings, seen, analyzers, metadataAnalyzer.id);
+  addDrafts(skillPkgDrafts, findings, seen, analyzers, metadataAnalyzer.id);
 
-  const primaryItems = inventory.items.filter((item) => item.withinPrimaryRoot);
-  const leastPrivilegeAnalyzer = analyzers.find((entry) => entry.id === 'skill-least-privilege')!;
+  const leastPrivilegeAnalyzer = analyzerById.get('skill-least-privilege')!;
   leastPrivilegeAnalyzer.objectsDiscovered = skillRoots.length;
   leastPrivilegeAnalyzer.objectsScanned = skillRoots.length;
-  addDrafts(await analyzeSkillLeastPrivilege(target.rootPath, skillRoots, primaryItems), findings, seen, analyzers, leastPrivilegeAnalyzer.id);
+  addDrafts(leastPrivDrafts, findings, seen, analyzers, leastPrivilegeAnalyzer.id);
 
-  const supplyChainStaticAnalyzer = analyzers.find((entry) => entry.id === 'supply-chain-static')!;
+  const supplyChainStaticAnalyzer = analyzerById.get('supply-chain-static')!;
   const allRelPaths = inventory.items.map((item) => item.relativePath);
   supplyChainStaticAnalyzer.objectsDiscovered = manifestContents.length + allRelPaths.filter((p) => /\.(?:pyc|pyo|pyd|wasm)$/i.test(p)).length;
   supplyChainStaticAnalyzer.objectsScanned = supplyChainStaticAnalyzer.objectsDiscovered;
@@ -2122,9 +2535,8 @@ export async function scanTarget(
     });
   }
 
-  const pinningAnalyzer = analyzers.find((entry) => entry.id === 'rug-pull-pinning')!;
+  const pinningAnalyzer = analyzerById.get('rug-pull-pinning')!;
   pinningAnalyzer.objectsDiscovered = pinningArtifacts.length;
-  const dataDir = process.env.AGENTSEC_DATA_DIR;
   if (dataDir) {
     const drift = await analyzeRugPullDrift(target.summary.id, pinningArtifacts, dataDir);
     pinningAnalyzer.objectsScanned = drift.pinnedCount;
@@ -2133,25 +2545,57 @@ export async function scanTarget(
     pinningAnalyzer.objectsScanned = 0;
   }
 
-  if (options.enableOsvSupplyChain) {
-    emit({ type: 'scan-progress', scanId, phase: 'skills', percent: 91, message: '正在向 OSV.dev 核对第三方依赖漏洞' });
-  }
-  const osvAnalyzer = analyzers.find((entry) => entry.id === 'supply-chain-osv')!;
-  const osvOutcome = await runOsvSupplyChainScan(manifestContents, {
-    enabled: Boolean(options.enableOsvSupplyChain),
-    ...(dataDir ? { dataDirectory: dataDir } : {}),
-  });
+  emit({ type: 'scan-progress', scanId, phase: 'memory', percent: 92, message: '正在运行签名深度静态分析、漏洞核验与运行态对账' });
+
+  const runDeepWithCache = async (): Promise<DeepPluginResult> => {
+    if (canCacheDeep && scanCache && deepCacheKey) {
+      const manifestHash = createHash('sha256')
+        .update([...deepManifestEntries].sort().join('\n'))
+        .digest('hex');
+      if (!earlyDeepPromise) {
+        const cachedDeep = scanCache.getDeepResult(deepCacheKey, manifestHash);
+        if (cachedDeep) return cachedDeep;
+      }
+      const freshDeep = await (earlyDeepPromise ?? runOptionalDeepPlugin(target.rootPath, {
+        excludedSubpaths: target.excludedSubpaths,
+        additionalRoots: target.additionalRoots,
+      }));
+      if (freshDeep.status === 'completed' || freshDeep.status === 'degraded') {
+        scanCache.putDeepResult(deepCacheKey, manifestHash, freshDeep);
+      }
+      return freshDeep;
+    }
+    return earlyDeepPromise ?? runOptionalDeepPlugin(target.rootPath, {
+      excludedSubpaths: target.excludedSubpaths,
+      additionalRoots: target.additionalRoots,
+    });
+  };
+
+  const hasProjectMcpOrClaude = inventory.items.some((item) =>
+    /(?:^|\/)(?:\.mcp\.json|\.claude\/)/i.test(item.relativePath),
+  );
+  const [osvOutcome, deepResult, cliProbe] = await Promise.all([
+    runOsvSupplyChainScan(manifestContents, {
+      enabled: Boolean(options.enableOsvSupplyChain),
+      ...(dataDir ? { dataDirectory: dataDir } : {}),
+    }),
+    runDeepWithCache(),
+    options.probeLiveMcpState
+      ? probeHostCliMcpReadOnly({
+        adapterId: target.summary.adapterId,
+        targetRoot: target.rootPath,
+        hasProjectMcpOrClaude,
+      })
+      : Promise.resolve(null),
+  ]);
+
+  const osvAnalyzer = analyzerById.get('supply-chain-osv')!;
   osvAnalyzer.status = osvOutcome.status;
   osvAnalyzer.objectsDiscovered = osvOutcome.objectsDiscovered;
   osvAnalyzer.objectsScanned = osvOutcome.objectsScanned;
   if (osvOutcome.reason) osvAnalyzer.reasons.add(osvOutcome.reason);
   addDrafts(osvOutcome.findings, findings, seen, analyzers, osvAnalyzer.id);
 
-  emit({ type: 'scan-progress', scanId, phase: 'memory', percent: 92, message: '正在运行签名 YARA / 跨文件 AST 深度静态插件' });
-  const deepResult = await runOptionalDeepPlugin(target.rootPath, {
-    excludedSubpaths: target.excludedSubpaths,
-    additionalRoots: target.additionalRoots,
-  });
   deep.status = deepResult.status;
   deep.objectsDiscovered = deepResult.objectsDiscovered;
   deep.objectsScanned = deepResult.objectsScanned;
@@ -2161,16 +2605,8 @@ export async function scanTarget(
     ...(finding.selector ? { selector: finding.selector } : {}),
   })), findings, seen, analyzers, deep.id);
 
-  const mcpReconcileAnalyzer = analyzers.find((entry) => entry.id === 'mcp-runtime-reconcile')!;
-  if (options.probeLiveMcpState) {
-    const hasProjectMcpOrClaude = inventory.items.some((item) =>
-      /(?:^|\/)(?:\.mcp\.json|\.claude\/)/i.test(item.relativePath),
-    );
-    const cliProbe = await probeHostCliMcpReadOnly({
-      adapterId: target.summary.adapterId,
-      targetRoot: target.rootPath,
-      hasProjectMcpOrClaude,
-    });
+  const mcpReconcileAnalyzer = analyzerById.get('mcp-runtime-reconcile')!;
+  if (cliProbe) {
     observedMcpRecords.push(...cliProbe.records);
     if (cliProbe.note) mcpReconcileAnalyzer.reasons.add(cliProbe.note);
   }
@@ -2343,6 +2779,10 @@ export async function scanTarget(
   };
   if (previousScan) {
     result.diff = computeScanDiff(previousScan, result);
+  }
+  scanCache?.pruneIfNeeded();
+  if (process.env.VITEST) {
+    closeSharedScanCache();
   }
   return result;
 }

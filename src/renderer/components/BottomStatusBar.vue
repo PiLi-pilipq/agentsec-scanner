@@ -14,7 +14,7 @@ defineProps<{
   <footer class="bottom-bar">
     <div class="engine-state">
       <span class="status-dot" :class="{ busy }" />
-      <b>{{ busy ? '正在执行安全扫描…' : '安全引擎就绪' }}</b>
+      <b>{{ busy ? '正在执行安全扫描…' : 'AST + ONNX 引擎就绪' }}</b>
     </div>
     <div class="runtime-stats">
       <span v-if="(targetCount ?? 0) > 0">

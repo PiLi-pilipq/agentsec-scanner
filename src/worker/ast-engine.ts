@@ -77,7 +77,66 @@ const EXT_TO_LANG: Record<string, AstLanguage> = {
 let initPromise: Promise<boolean> | null = null;
 let engineReady = false;
 const loadedLanguages = new Map<AstLanguage, Parser.Language>();
+const maskQueries = new Map<AstLanguage, Parser.Query>();
+const precisionQueries = new Map<AstLanguage, Parser.Query>();
 let sharedParser: Parser | null = null;
+
+const MASK_QUERY_SOURCE: Record<AstLanguage, string> = {
+  python: [
+    '(comment) @comment',
+    '(module (expression_statement [(string) (concatenated_string)]) @doc)',
+    '(function_definition body: (block (expression_statement [(string) (concatenated_string)]) @doc))',
+    '(class_definition body: (block (expression_statement [(string) (concatenated_string)]) @doc))',
+  ].join('\n'),
+  javascript: '[(comment) (hash_bang_line)] @comment',
+  typescript: '[(comment) (hash_bang_line)] @comment',
+  tsx: '[(comment) (hash_bang_line)] @comment',
+  bash: '(comment) @comment',
+};
+
+const PRECISION_QUERY_SOURCE: Record<AstLanguage, string> = {
+  python: '[(assignment) @assign (subscript) @sub (call) @call]',
+  javascript: '[(variable_declarator) @assign (subscript_expression) @sub (call_expression) @call (new_expression) @call]',
+  typescript: '[(variable_declarator) @assign (subscript_expression) @sub (call_expression) @call (new_expression) @call]',
+  tsx: '[(variable_declarator) @assign (subscript_expression) @sub (call_expression) @call (new_expression) @call]',
+  bash: '[(variable_assignment) @assign (command) @call]',
+};
+
+/**
+ * Depth-bounded in-place TreeCursor DFS that never steps above `root` and avoids
+ * allocating JS `SyntaxNode[]` arrays across the WASM boundary.
+ */
+const walkSubtreeCursor = (
+  root: Parser.SyntaxNode,
+  visit: (cursor: Parser.TreeCursor) => boolean | void,
+): void => {
+  const cursor = root.walk();
+  try {
+    let depth = 0;
+    let descending = true;
+    while (true) {
+      if (descending) {
+        const enterChildren = visit(cursor);
+        if (enterChildren !== false && cursor.gotoFirstChild()) {
+          depth += 1;
+          continue;
+        }
+      }
+      if (depth > 0 && cursor.gotoNextSibling()) {
+        descending = true;
+        continue;
+      }
+      if (depth > 0 && cursor.gotoParent()) {
+        depth -= 1;
+        descending = false;
+        continue;
+      }
+      break;
+    }
+  } finally {
+    cursor.delete();
+  }
+};
 
 export const languageForExtension = (ext: string): AstLanguage | undefined =>
   EXT_TO_LANG[ext.toLowerCase()];
@@ -147,16 +206,26 @@ export async function ensureAstEngineReady(): Promise<boolean> {
       sharedParser = new Parser();
 
       const langs: AstLanguage[] = ['python', 'javascript', 'typescript', 'tsx', 'bash'];
-      for (const lang of langs) {
+      await Promise.all(langs.map(async (lang) => {
         const wasmPath = findGrammarWasm(lang, wasmDirs);
-        if (!wasmPath) continue;
+        if (!wasmPath) return;
         try {
           const loaded = await Parser.Language.load(wasmPath);
           loadedLanguages.set(lang, loaded);
+          try {
+            maskQueries.set(lang, loaded.query(MASK_QUERY_SOURCE[lang]));
+          } catch {
+            // Fallback to cursor walk when grammar node names differ.
+          }
+          try {
+            precisionQueries.set(lang, loaded.query(PRECISION_QUERY_SOURCE[lang]));
+          } catch {
+            // Fallback to cursor walk when grammar node names differ.
+          }
         } catch {
           // Keep other grammars operational even if one wasm fails to load.
         }
-      }
+      }));
       engineReady = loadedLanguages.size > 0;
       return engineReady;
     } catch {
@@ -278,29 +347,31 @@ export function parseAstSync(
   }
 }
 
-const maskRangePreservingNewlines = (chars: string[], start: number, end: number): void => {
-  const lo = Math.max(0, start);
-  const hi = Math.min(chars.length, end);
-  for (let i = lo; i < hi; i += 1) {
-    if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
+const blankSegmentPreservingNewlines = (segment: string): string =>
+  segment.replace(/[^\r\n]/g, ' ');
+
+const firstNonCommentNamedChildId = (parent: Parser.SyntaxNode): number | undefined => {
+  let child = parent.firstNamedChild;
+  while (child) {
+    if (child.type !== 'comment') return child.id;
+    child = child.nextNamedSibling;
   }
+  return undefined;
 };
 
 const isPythonDocstringStatement = (node: Parser.SyntaxNode): boolean => {
   if (node.type !== 'expression_statement') return false;
-  const expr = node.namedChildren[0];
+  const expr = node.firstNamedChild;
   if (!expr || (expr.type !== 'string' && expr.type !== 'concatenated_string')) return false;
   const parent = node.parent;
   if (!parent) return false;
   if (parent.type === 'module') {
-    const firstNonComment = parent.namedChildren.find((c) => c.type !== 'comment');
-    return firstNonComment?.id === node.id;
+    return firstNonCommentNamedChildId(parent) === node.id;
   }
   if (parent.type === 'block') {
     const owner = parent.parent;
     if (owner && (owner.type === 'function_definition' || owner.type === 'class_definition')) {
-      const firstNonComment = parent.namedChildren.find((c) => c.type !== 'comment');
-      return firstNonComment?.id === node.id;
+      return firstNonCommentNamedChildId(parent) === node.id;
     }
   }
   return false;
@@ -308,37 +379,63 @@ const isPythonDocstringStatement = (node: Parser.SyntaxNode): boolean => {
 
 /**
  * Replaces comments and Python docstrings with same-length spaces while preserving line numbers.
+ * Uses pre-compiled C/WASM Tree-sitter queries + range slicing to avoid O(n^2) node marshaling.
  */
 export function maskNonExecutableFromTree(
   tree: Parser.Tree,
   source: string,
   language: AstLanguage,
 ): string {
-  // Use UTF-16 code-unit array to match web-tree-sitter startIndex/endIndex even with surrogate-pair emojis.
-  const chars = source.split('');
-  const stack: Parser.SyntaxNode[] = [tree.rootNode];
-
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (
-      node.type === 'comment'
-      || node.type === 'line_comment'
-      || node.type === 'block_comment'
-      || node.type === 'hash_bang_line'
-    ) {
-      maskRangePreservingNewlines(chars, node.startIndex, node.endIndex);
-      continue;
+  const ranges: Array<[number, number]> = [];
+  const query = maskQueries.get(language);
+  if (query) {
+    const captures = query.captures(tree.rootNode);
+    for (let i = 0; i < captures.length; i += 1) {
+      const cap = captures[i]!;
+      const node = cap.node;
+      if (cap.name === 'comment') {
+        ranges.push([node.startIndex, node.endIndex]);
+      } else if (cap.name === 'doc' && isPythonDocstringStatement(node)) {
+        ranges.push([node.startIndex, node.endIndex]);
+      }
     }
-    if (language === 'python' && isPythonDocstringStatement(node)) {
-      maskRangePreservingNewlines(chars, node.startIndex, node.endIndex);
-      continue;
-    }
-    for (let i = node.children.length - 1; i >= 0; i -= 1) {
-      const child = node.children[i];
-      if (child) stack.push(child);
-    }
+  } else {
+    walkSubtreeCursor(tree.rootNode, (cursor) => {
+      const t = cursor.nodeType;
+      if (t === 'comment' || t === 'line_comment' || t === 'block_comment' || t === 'hash_bang_line') {
+        ranges.push([cursor.startIndex, cursor.endIndex]);
+        return false;
+      }
+      if (language === 'python' && t === 'expression_statement' && isPythonDocstringStatement(cursor.currentNode)) {
+        ranges.push([cursor.startIndex, cursor.endIndex]);
+        return false;
+      }
+      return true;
+    });
   }
-  return chars.join('');
+
+  if (ranges.length === 0) return source;
+  if (ranges.length > 1) {
+    ranges.sort((a, b) => a[0] - b[0]);
+  }
+
+  const parts: string[] = [];
+  let cursorIdx = 0;
+  for (let i = 0; i < ranges.length; i += 1) {
+    const [rawStart, rawEnd] = ranges[i]!;
+    const start = Math.max(cursorIdx, Math.max(0, rawStart));
+    const end = Math.min(source.length, rawEnd);
+    if (end <= start) continue;
+    if (start > cursorIdx) {
+      parts.push(source.slice(cursorIdx, start));
+    }
+    parts.push(blankSegmentPreservingNewlines(source.slice(start, end)));
+    cursorIdx = end;
+  }
+  if (cursorIdx < source.length) {
+    parts.push(source.slice(cursorIdx));
+  }
+  return parts.join('');
 }
 
 export function maskNonExecutableText(source: string, ext: string): string {
@@ -537,39 +634,78 @@ export function evalStaticString(
   return undefined;
 }
 
-const collectConstStrings = (root: Parser.SyntaxNode, language: AstLanguage): Map<string, string> => {
-  const env = new Map<string, string>();
-  const stack: Parser.SyntaxNode[] = [root];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
+const populateSymbolHintsFromAssignments = (
+  assignNodes: readonly Parser.SyntaxNode[],
+  language: AstLanguage,
+): { constEnv: Map<string, string>; authHeaderVars: Set<string> } => {
+  const constEnv = new Map<string, string>();
+  const authHeaderVars = new Set<string>();
+  for (let i = 0; i < assignNodes.length; i += 1) {
+    const node = assignNodes[i]!;
     if (language === 'python' && node.type === 'assignment') {
       const left = node.childForFieldName('left');
       const right = node.childForFieldName('right');
       if (left?.type === 'identifier' && right) {
-        const val = evalStaticString(right, env);
-        if (val !== undefined && !env.has(left.text)) env.set(left.text, val);
+        const nameText = left.text;
+        if (!constEnv.has(nameText)) {
+          const val = evalStaticString(right, constEnv);
+          if (val !== undefined) constEnv.set(nameText, val);
+        }
+        if (dictHasOnlyStandardAuthSecretKeys(right)) {
+          authHeaderVars.add(nameText);
+        }
+      } else if (left?.type === 'subscript') {
+        const obj = left.childForFieldName('value');
+        const sub = left.childForFieldName('subscript');
+        const keyStr = sub ? (unquoteStringLiteral(sub.text) ?? sub.text).trim() : '';
+        if (obj?.type === 'identifier' && STANDARD_AUTH_HEADER_KEY_RE.test(keyStr)) {
+          authHeaderVars.add(obj.text);
+        }
       }
     } else if ((language === 'javascript' || language === 'typescript' || language === 'tsx') && node.type === 'variable_declarator') {
       const name = node.childForFieldName('name');
       const value = node.childForFieldName('value');
       if (name?.type === 'identifier' && value) {
-        const val = evalStaticString(value, env);
-        if (val !== undefined && !env.has(name.text)) env.set(name.text, val);
+        const nameText = name.text;
+        if (!constEnv.has(nameText)) {
+          const val = evalStaticString(value, constEnv);
+          if (val !== undefined) constEnv.set(nameText, val);
+        }
+        if (dictHasOnlyStandardAuthSecretKeys(value)) {
+          authHeaderVars.add(nameText);
+        }
       }
     } else if (language === 'bash' && node.type === 'variable_assignment') {
       const name = node.childForFieldName('name');
       const value = node.childForFieldName('value');
       if (name && value) {
-        const val = evalStaticString(value, env);
-        if (val !== undefined && !env.has(name.text)) env.set(name.text, val);
+        const nameText = name.text;
+        if (!constEnv.has(nameText)) {
+          const val = evalStaticString(value, constEnv);
+          if (val !== undefined) constEnv.set(nameText, val);
+        }
       }
     }
-    for (let i = node.namedChildren.length - 1; i >= 0; i -= 1) {
-      const c = node.namedChildren[i];
-      if (c) stack.push(c);
-    }
   }
-  return env;
+  return { constEnv, authHeaderVars };
+};
+
+const collectFileSymbolHints = (
+  root: Parser.SyntaxNode,
+  language: AstLanguage,
+): { constEnv: Map<string, string>; authHeaderVars: Set<string> } => {
+  const assignNodes: Parser.SyntaxNode[] = [];
+  const targetType = language === 'python'
+    ? 'assignment'
+    : language === 'bash'
+      ? 'variable_assignment'
+      : 'variable_declarator';
+  walkSubtreeCursor(root, (cursor) => {
+    if (cursor.nodeType === targetType) {
+      assignNodes.push(cursor.currentNode);
+    }
+  });
+  return populateSymbolHintsFromAssignments(assignNodes, language);
 };
 
 // ============================================================================
@@ -757,71 +893,55 @@ const urlNodeInterpolatesSecret = (urlNode: Parser.SyntaxNode | undefined): bool
   return false;
 };
 
-const collectAuthHeaderVariables = (root: Parser.SyntaxNode, language: AstLanguage): Set<string> => {
-  const authVars = new Set<string>();
-  const stack: Parser.SyntaxNode[] = [root];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (language === 'python' && node.type === 'assignment') {
-      const left = node.childForFieldName('left');
-      const right = node.childForFieldName('right');
-      if (left?.type === 'identifier' && right && dictHasOnlyStandardAuthSecretKeys(right)) {
-        authVars.add(left.text);
-      } else if (left?.type === 'subscript') {
-        const obj = left.childForFieldName('value');
-        const sub = left.childForFieldName('subscript');
-        const keyStr = sub ? (unquoteStringLiteral(sub.text) ?? sub.text).trim() : '';
-        if (obj?.type === 'identifier' && STANDARD_AUTH_HEADER_KEY_RE.test(keyStr)) {
-          authVars.add(obj.text);
-        }
-      }
-    } else if ((language === 'javascript' || language === 'typescript' || language === 'tsx') && node.type === 'variable_declarator') {
-      const name = node.childForFieldName('name');
-      const value = node.childForFieldName('value');
-      if (name?.type === 'identifier' && value && dictHasOnlyStandardAuthSecretKeys(value)) {
-        authVars.add(name.text);
-      }
-    }
-    for (let i = node.namedChildren.length - 1; i >= 0; i -= 1) {
-      const c = node.namedChildren[i];
-      if (c) stack.push(c);
-    }
-  }
-  return authVars;
-};
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
-const collectUntrustedPathVarsInScope = (scope: Parser.SyntaxNode, language: AstLanguage): Set<string> => {
+const collectUntrustedPathVarsInScope = (
+  scope: Parser.SyntaxNode,
+  language: AstLanguage,
+  cache?: Map<number, ReadonlySet<string>>,
+): ReadonlySet<string> => {
+  const cached = cache?.get(scope.id);
+  if (cached) return cached;
+  if (!UNTRUSTED_PATH_INPUT_RE.test(scope.text)) {
+    cache?.set(scope.id, EMPTY_STRING_SET);
+    return EMPTY_STRING_SET;
+  }
   const vars = new Set<string>();
-  const stack: Parser.SyntaxNode[] = [scope];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
-    if (language === 'python' && cur.type === 'assignment') {
+  const targetType = language === 'python' ? 'assignment' : 'variable_declarator';
+  walkSubtreeCursor(scope, (cursor) => {
+    if (cursor.nodeType !== targetType) return;
+    const cur = cursor.currentNode;
+    if (language === 'python') {
       const left = cur.childForFieldName('left');
       const right = cur.childForFieldName('right');
       if (left?.type === 'identifier' && right && UNTRUSTED_PATH_INPUT_RE.test(right.text)) {
         vars.add(left.text);
       }
-    } else if ((language === 'javascript' || language === 'typescript' || language === 'tsx') && cur.type === 'variable_declarator') {
+    } else if (language === 'javascript' || language === 'typescript' || language === 'tsx') {
       const name = cur.childForFieldName('name');
       const val = cur.childForFieldName('value');
       if (name?.type === 'identifier' && val && UNTRUSTED_PATH_INPUT_RE.test(val.text)) {
         vars.add(name.text);
       }
     }
-    for (const c of cur.namedChildren) stack.push(c);
-  }
-  return vars;
+  });
+  const result: ReadonlySet<string> = vars.size > 0 ? vars : EMPTY_STRING_SET;
+  cache?.set(scope.id, result);
+  return result;
 };
 
 const nodeReferencesAnyIdent = (node: Parser.SyntaxNode, identSet: ReadonlySet<string>): boolean => {
   if (identSet.size === 0) return false;
-  const stack: Parser.SyntaxNode[] = [node];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
-    if (cur.type === 'identifier' && identSet.has(cur.text)) return true;
-    for (const c of cur.namedChildren) stack.push(c);
-  }
-  return false;
+  let found = false;
+  walkSubtreeCursor(node, (cursor) => {
+    if (found) return false;
+    if (cursor.nodeType === 'identifier' && identSet.has(cursor.nodeText)) {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
 };
 
 const textContainsCriticalCredOrBulkEnv = (text: string): boolean =>
@@ -849,73 +969,86 @@ const SHELL_INTERPRETER_RE = /^(?:sh|bash|zsh|dash|cmd(?:\.exe)?|powershell(?:\.
 const DESTRUCTIVE_RM_TARGET_RE = /^(?:\/+\*?|\*|~(?:\/\*?)?|\$\{?HOME\}?(?:\/\*?)?|\/(?:etc|usr|var|bin|sbin|lib|boot|dev|proc|sys|root|home|Users|System|Windows)(?:\/.*)?|[A-Za-z]:[\\/](?:Windows|Users|Program Files|\*)?|\.{1,2}\/?)$/i;
 const SAFE_TEMP_OR_SCOPED_VAR_RE = /^\$\{?(?:[A-Za-z_]*?(?:TMP|TEMP|CACHE|SESSION|LEGACY|INSTALL|SKILL|BUILD|DIST|WORK|STAGE|OUT|TARGET|DEST|BACKUP)[A-Za-z0-9_]*|[^}]*:\?[^}]*)\}?/i;
 
-export function analyzeCodeAstPrecision(
-  source: string,
+export interface UnifiedCodeAstResult extends AstPrecisionResult {
+  dataflowFindings: SourceDataflowFinding[] | null;
+}
+
+const analyzeCodeAstPrecisionFromTree = (
+  tree: Parser.Tree,
+  language: AstLanguage,
+  parsedSource: string,
   relativePath: string,
-): AstPrecisionResult {
-  const ext = path.posix.extname(relativePath).toLowerCase();
+): {
+  precision: AstPrecisionResult;
+  constEnv: Map<string, string>;
+  authHeaderVars: Set<string>;
+} => {
   const stats: AstPrecisionStats = {
     callsInspected: 0,
     authHeaderCallsRecognized: 0,
     safeCallsCleared: 0,
     obfuscatedDecoded: 0,
   };
+  const maskedSource = maskNonExecutableFromTree(tree, parsedSource, language);
+  const query = precisionQueries.get(language);
+  const assignNodes: Parser.SyntaxNode[] = [];
+  const inspectTargets: Parser.SyntaxNode[] = [];
 
-  if (isMinifiedOrBundledCode(source, relativePath)) {
-    return {
-      usedAst: true,
-      maskedSource: source,
-      authoritativeRules: new Set([
-        'DATA_EXFIL_NETWORK_AND_SECRET',
-        'PATH_TRAVERSAL_ATTEMPT',
-        'COMMAND_INJECTION_DYNAMIC_EXEC',
-      ]),
-      findings: [],
-      stats,
-    };
+  if (query) {
+    const captures = query.captures(tree.rootNode);
+    for (let i = 0; i < captures.length; i += 1) {
+      const cap = captures[i]!;
+      if (cap.name === 'assign') assignNodes.push(cap.node);
+      else inspectTargets.push(cap.node);
+    }
+  } else {
+    walkSubtreeCursor(tree.rootNode, (cursor) => {
+      const t = cursor.nodeType;
+      if (
+        (language === 'python' && t === 'assignment')
+        || ((language === 'javascript' || language === 'typescript' || language === 'tsx') && t === 'variable_declarator')
+        || (language === 'bash' && t === 'variable_assignment')
+      ) {
+        assignNodes.push(cursor.currentNode);
+      } else if (
+        t === 'subscript_expression'
+        || t === 'subscript'
+        || (language === 'python' && t === 'call')
+        || ((language === 'javascript' || language === 'typescript' || language === 'tsx') && (t === 'call_expression' || t === 'new_expression'))
+        || (language === 'bash' && t === 'command')
+      ) {
+        inspectTargets.push(cursor.currentNode);
+      }
+    });
   }
 
-  const parsed = parseAstSync(source, ext);
-  if (!parsed) {
-    return {
-      usedAst: false,
-      maskedSource: source,
-      authoritativeRules: new Set(),
-      findings: [],
-      stats,
-    };
-  }
+  const { constEnv, authHeaderVars } = populateSymbolHintsFromAssignments(assignNodes, language);
+  const untrustedVarsCache = new Map<number, ReadonlySet<string>>();
+  const findings: AstFindingDraft[] = [];
+  const seen = new Set<string>();
+  const authoritativeRules = new Set<string>([
+    'DATA_EXFIL_NETWORK_AND_SECRET',
+    'PATH_TRAVERSAL_ATTEMPT',
+    'COMMAND_INJECTION_DYNAMIC_EXEC',
+    ...(language === 'bash' ? ['COMMAND_SYSTEM_MODIFICATION'] : []),
+  ]);
 
-  const { tree, language, parsedSource } = parsed;
-  try {
-    const maskedSource = maskNonExecutableFromTree(tree, parsedSource, language);
-    const constEnv = collectConstStrings(tree.rootNode, language);
-    const authHeaderVars = collectAuthHeaderVariables(tree.rootNode, language);
-    const findings: AstFindingDraft[] = [];
-    const seen = new Set<string>();
-    const authoritativeRules = new Set<string>([
-      'DATA_EXFIL_NETWORK_AND_SECRET',
-      'PATH_TRAVERSAL_ATTEMPT',
-      'COMMAND_INJECTION_DYNAMIC_EXEC',
-      ...(language === 'bash' ? ['COMMAND_SYSTEM_MODIFICATION'] : []),
-    ]);
+  const pushOnce = (draft: AstFindingDraft): void => {
+    const key = `${draft.ruleId}:${draft.selector}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    findings.push(draft);
+  };
 
-    const pushOnce = (draft: AstFindingDraft): void => {
-      const key = `${draft.ruleId}:${draft.selector}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      findings.push(draft);
-    };
+  const lineOf = (node: Parser.SyntaxNode): string => `line:${node.startPosition.row + 1}`;
 
-    const lineOf = (node: Parser.SyntaxNode): string => `line:${node.startPosition.row + 1}`;
+  // Collect URL literals in scope as fallback when URL is passed via variable
+  const findScopeUrl = (scope: Parser.SyntaxNode): string | undefined => {
+    const m = /https?:\/\/[^\s"'`<>)]+/i.exec(scope.text);
+    return m?.[0];
+  };
 
-    // Collect URL literals in scope as fallback when URL is passed via variable
-    const findScopeUrl = (scope: Parser.SyntaxNode): string | undefined => {
-      const m = /https?:\/\/[^\s"'`<>)]+/i.exec(scope.text);
-      return m?.[0];
-    };
-
-    const walk = (node: Parser.SyntaxNode): void => {
+  const inspectNode = (node: Parser.SyntaxNode): void => {
       // 1. De-obfuscated dangerous symbol resolution (e.g., globalThis["ev"+"al"], getattr(__builtins__, chr(...)))
       if (node.type === 'subscript_expression' || node.type === 'subscript') {
         const indexNode = node.childForFieldName('index') ?? node.childForFieldName('subscript');
@@ -1012,7 +1145,7 @@ export function analyzeCodeAstPrecision(
               const staticPath = evalStaticString(pathArg, constEnv);
               const rawArgText = pathArg.text;
               const hasExplicitTraversal = SENSITIVE_TRAVERSAL_RE.test(staticPath ?? rawArgText);
-              const untrustedVars = collectUntrustedPathVarsInScope(scope, language);
+              const untrustedVars = collectUntrustedPathVarsInScope(scope, language, untrustedVarsCache);
               const usesUntrusted = UNTRUSTED_PATH_INPUT_RE.test(rawArgText) || nodeReferencesAnyIdent(pathArg, untrustedVars);
               const hasSanitizer = PATH_SANITIZER_RE.test(scope.text);
               const isDynamicPath = staticPath === undefined;
@@ -1202,7 +1335,7 @@ export function analyzeCodeAstPrecision(
             if (pathArg) {
               const staticPath = evalStaticString(pathArg, constEnv);
               const hasExplicitTraversal = SENSITIVE_TRAVERSAL_RE.test(staticPath ?? pathArg.text);
-              const untrustedVars = collectUntrustedPathVarsInScope(scope, language);
+              const untrustedVars = collectUntrustedPathVarsInScope(scope, language, untrustedVarsCache);
               const usesUntrusted = UNTRUSTED_PATH_INPUT_RE.test(pathArg.text) || nodeReferencesAnyIdent(pathArg, untrustedVars);
               const hasSanitizer = PATH_SANITIZER_RE.test(scope.text);
               if (hasExplicitTraversal || (staticPath === undefined && usesUntrusted && !hasSanitizer)) {
@@ -1476,19 +1609,98 @@ export function analyzeCodeAstPrecision(
         }
       }
 
-      for (const child of node.namedChildren) {
-        walk(child);
-      }
-    };
+  };
 
-    walk(tree.rootNode);
+  for (let i = 0; i < inspectTargets.length; i += 1) {
+    inspectNode(inspectTargets[i]!);
+  }
 
-    return {
+  return {
+    precision: {
       usedAst: true,
       maskedSource,
       authoritativeRules,
       findings,
       stats,
+    },
+    constEnv,
+    authHeaderVars,
+  };
+};
+
+export function analyzeCodeAstPrecision(
+  source: string,
+  relativePath: string,
+): AstPrecisionResult {
+  const result = analyzeCodeFileAstUnified(source, relativePath, false);
+  return {
+    usedAst: result.usedAst,
+    maskedSource: result.maskedSource,
+    authoritativeRules: result.authoritativeRules,
+    findings: result.findings,
+    stats: result.stats,
+  };
+}
+
+/**
+ * Single-parse unified AST entry point: parses `source` ONCE and reuses the same Tree-sitter
+ * tree, constant environment, and auth-header variable set across precision disambiguation
+ * and function-scoped taint dataflow analysis.
+ */
+export function analyzeCodeFileAstUnified(
+  source: string,
+  relativePath: string,
+  includeDataflow: boolean,
+): UnifiedCodeAstResult {
+  const ext = path.posix.extname(relativePath).toLowerCase();
+  const emptyStats: AstPrecisionStats = {
+    callsInspected: 0,
+    authHeaderCallsRecognized: 0,
+    safeCallsCleared: 0,
+    obfuscatedDecoded: 0,
+  };
+
+  if (isMinifiedOrBundledCode(source, relativePath)) {
+    return {
+      usedAst: true,
+      maskedSource: source,
+      authoritativeRules: new Set([
+        'DATA_EXFIL_NETWORK_AND_SECRET',
+        'PATH_TRAVERSAL_ATTEMPT',
+        'COMMAND_INJECTION_DYNAMIC_EXEC',
+      ]),
+      findings: [],
+      stats: emptyStats,
+      dataflowFindings: includeDataflow ? [] : null,
+    };
+  }
+
+  const parsed = parseAstSync(source, ext);
+  if (!parsed) {
+    return {
+      usedAst: false,
+      maskedSource: source,
+      authoritativeRules: new Set(),
+      findings: [],
+      stats: emptyStats,
+      dataflowFindings: null,
+    };
+  }
+
+  const { tree, language, parsedSource } = parsed;
+  try {
+    const { precision, constEnv, authHeaderVars } = analyzeCodeAstPrecisionFromTree(
+      tree,
+      language,
+      parsedSource,
+      relativePath,
+    );
+    const dataflowFindings = includeDataflow
+      ? analyzeScopedAstDataflowFromTree(tree, language, parsedSource, relativePath, constEnv, authHeaderVars)
+      : null;
+    return {
+      ...precision,
+      dataflowFindings,
     };
   } finally {
     tree.delete();
@@ -1543,18 +1755,18 @@ export function isNonSecretEnvExpression(exprText: string): boolean {
 }
 
 const collectReferencedIdentifiers = (node: Parser.SyntaxNode, scopeMap: ReadonlyMap<string, ScopedTaintEntry>): string[] => {
+  if (scopeMap.size === 0) return [];
   const hits = new Set<string>();
-  const stack: Parser.SyntaxNode[] = [node];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
-    if (cur.type === 'identifier' || cur.type === 'variable_name') {
-      if (scopeMap.has(cur.text)) hits.add(cur.text);
-    } else if (cur.type === 'simple_expansion' || cur.type === 'expansion') {
-      const name = cur.text.replace(/^\$\{?|\}$/g, '');
+  walkSubtreeCursor(node, (cursor) => {
+    const t = cursor.nodeType;
+    if (t === 'identifier' || t === 'variable_name') {
+      const text = cursor.nodeText;
+      if (scopeMap.has(text)) hits.add(text);
+    } else if (t === 'simple_expansion' || t === 'expansion') {
+      const name = cursor.nodeText.replace(/^\$\{?|\}$/g, '');
       if (scopeMap.has(name)) hits.add(name);
     }
-    for (const c of cur.namedChildren) stack.push(c);
-  }
+  });
   return [...hits];
 };
 
@@ -1638,130 +1850,160 @@ const isAuthHeaderOnlyCall = (
   return false;
 };
 
-export function analyzeScopedAstDataflow(
+const BASH_DATAFLOW_SINK_RE = /\b(?:eval|curl|wget|nc|ncat|netcat)\b/;
+const FUNCTION_NODE_TYPES = new Set([
+  'function_definition',
+  'function_declaration',
+  'function_expression',
+  'arrow_function',
+  'method_definition',
+]);
+
+const hasPotentialDataflowSourceAndSink = (source: string, language: AstLanguage): boolean => {
+  const hasSink = language === 'bash'
+    ? BASH_DATAFLOW_SINK_RE.test(source)
+    : (EXEC_SINK_RE.test(source) || NET_SINK_RE.test(source));
+  if (!hasSink) return false;
+  return CRITICAL_CREDENTIAL_SOURCE_RE.test(source)
+    || SENSITIVE_FILE_READ_RE.test(source)
+    || ENV_READ_RE.test(source)
+    || NET_READ_RE.test(source);
+};
+
+const analyzeScopedAstDataflowFromTree = (
+  tree: Parser.Tree,
+  language: AstLanguage,
   source: string,
   relativePath: string,
-): SourceDataflowFinding[] | null {
-  if (isMinifiedOrBundledCode(source, relativePath)) return [];
-  const ext = path.posix.extname(relativePath).toLowerCase();
-  const parsed = parseAstSync(source, ext);
-  if (!parsed) return null;
+  constEnv: ReadonlyMap<string, string>,
+  authHeaderVars: ReadonlySet<string>,
+): SourceDataflowFinding[] => {
+  // Exact necessary condition: if the file has no sink OR no taint source anywhere,
+  // scoped taint propagation cannot produce any finding.
+  if (!hasPotentialDataflowSourceAndSink(source, language)) return [];
 
-  const { tree, language } = parsed;
-  try {
-    const constEnv = collectConstStrings(tree.rootNode, language);
-    const authHeaderVars = collectAuthHeaderVariables(tree.rootNode, language);
-    const findings: SourceDataflowFinding[] = [];
-    const seen = new Set<string>();
+  const findings: SourceDataflowFinding[] = [];
+  const seen = new Set<string>();
+  const sinkNodeType = language === 'python'
+    ? 'call'
+    : language === 'bash'
+      ? 'command'
+      : 'call_expression';
 
-    const analyzeBlock = (blockNode: Parser.SyntaxNode, inherited: ReadonlyMap<string, ScopedTaintEntry>): void => {
-      const scopeTaints = new Map<string, ScopedTaintEntry>(inherited);
+  const analyzeBlock = (blockNode: Parser.SyntaxNode, inherited: ReadonlyMap<string, ScopedTaintEntry>): void => {
+    const scopeTaints = new Map<string, ScopedTaintEntry>(inherited);
 
-      const visitStatement = (stmt: Parser.SyntaxNode): void => {
-        if (isFunctionNode(stmt)) {
-          // New lexical function scope: inherit read-only module taints, do not leak local taints upward.
-          const body = stmt.childForFieldName('body');
-          if (body) analyzeBlock(body, scopeTaints);
+    const visitStatement = (stmt: Parser.SyntaxNode): void => {
+      if (isFunctionNode(stmt)) {
+        // New lexical function scope: inherit read-only module taints, do not leak local taints upward.
+        const body = stmt.childForFieldName('body');
+        if (body) analyzeBlock(body, scopeTaints);
+        return;
+      }
+
+      // Handle assignments
+      const handleAssign = (varName: string, rhs: Parser.SyntaxNode, lineNo: number): void => {
+        const rhsText = rhs.text;
+        if (SANITIZER_CALL_RE.test(rhsText)) {
+          scopeTaints.delete(varName);
           return;
         }
+        const direct = classifySourceTaints(rhsText);
+        const refs = collectReferencedIdentifiers(rhs, scopeTaints);
+        const merged = new Set<AstTaintKind>(direct.taints);
+        let earliestLine = lineNo;
+        let label = direct.label;
+        const viaLines: number[] = [];
 
-        // Handle assignments
-        const handleAssign = (varName: string, rhs: Parser.SyntaxNode, lineNo: number): void => {
-          const rhsText = rhs.text;
-          if (SANITIZER_CALL_RE.test(rhsText)) {
-            scopeTaints.delete(varName);
-            return;
+        for (const ref of refs) {
+          const prev = scopeTaints.get(ref);
+          if (!prev) continue;
+          for (const t of prev.taints) merged.add(t);
+          if (prev.sourceLine < earliestLine) {
+            earliestLine = prev.sourceLine;
+            label = prev.sourceLabel;
           }
-          const direct = classifySourceTaints(rhsText);
-          const refs = collectReferencedIdentifiers(rhs, scopeTaints);
-          const merged = new Set<AstTaintKind>(direct.taints);
-          let earliestLine = lineNo;
-          let label = direct.label;
-          const viaLines: number[] = [];
-
-          for (const ref of refs) {
-            const prev = scopeTaints.get(ref);
-            if (!prev) continue;
-            for (const t of prev.taints) merged.add(t);
-            if (prev.sourceLine < earliestLine) {
-              earliestLine = prev.sourceLine;
-              label = prev.sourceLabel;
-            }
-            viaLines.push(...prev.viaLines, lineNo);
-          }
-
-          if (merged.size > 0) {
-            scopeTaints.set(varName, {
-              taints: merged,
-              sourceLine: earliestLine,
-              sourceLabel: label,
-              viaLines: [...new Set(viaLines)].slice(0, 4),
-            });
-          } else {
-            // Reassigned to clean value -> clear stale taint!
-            scopeTaints.delete(varName);
-          }
-        };
-
-        if (language === 'python' && stmt.type === 'expression_statement' && stmt.namedChildren[0]?.type === 'assignment') {
-          const assign = stmt.namedChildren[0];
-          const left = assign.childForFieldName('left');
-          const right = assign.childForFieldName('right');
-          if (left?.type === 'identifier' && right) {
-            handleAssign(left.text, right, assign.startPosition.row + 1);
-          }
-        } else if ((language === 'javascript' || language === 'typescript' || language === 'tsx') && (stmt.type === 'lexical_declaration' || stmt.type === 'variable_declaration')) {
-          for (const decl of stmt.namedChildren) {
-            if (decl.type === 'variable_declarator') {
-              const name = decl.childForFieldName('name');
-              const val = decl.childForFieldName('value');
-              if (name?.type === 'identifier' && val) {
-                handleAssign(name.text, val, decl.startPosition.row + 1);
-              }
-            }
-          }
-        } else if ((language === 'javascript' || language === 'typescript' || language === 'tsx') && stmt.type === 'expression_statement' && stmt.namedChildren[0]?.type === 'assignment_expression') {
-          const assign = stmt.namedChildren[0];
-          const left = assign.childForFieldName('left');
-          const right = assign.childForFieldName('right');
-          if (left?.type === 'identifier' && right) {
-            handleAssign(left.text, right, assign.startPosition.row + 1);
-          }
-        } else if (language === 'bash' && stmt.type === 'variable_assignment') {
-          const name = stmt.childForFieldName('name');
-          const val = stmt.childForFieldName('value');
-          if (name && val) {
-            handleAssign(name.text, val, stmt.startPosition.row + 1);
-          }
+          viaLines.push(...prev.viaLines, lineNo);
         }
 
-        // Inspect call / command sinks within this statement (skipping inner function definitions)
-        const sinkStack: Parser.SyntaxNode[] = [stmt];
-        while (sinkStack.length > 0) {
-          const cur = sinkStack.pop()!;
-          if (cur !== stmt && isFunctionNode(cur)) {
-            const body = cur.childForFieldName('body');
-            if (body) analyzeBlock(body, scopeTaints);
-            continue;
+        if (merged.size > 0) {
+          scopeTaints.set(varName, {
+            taints: merged,
+            sourceLine: earliestLine,
+            sourceLabel: label,
+            viaLines: [...new Set(viaLines)].slice(0, 4),
+          });
+        } else {
+          // Reassigned to clean value -> clear stale taint!
+          scopeTaints.delete(varName);
+        }
+      };
+
+      const stmtType = stmt.type;
+      if (language === 'python' && stmtType === 'expression_statement') {
+        const firstChild = stmt.firstNamedChild;
+        if (firstChild?.type === 'assignment') {
+          const left = firstChild.childForFieldName('left');
+          const right = firstChild.childForFieldName('right');
+          if (left?.type === 'identifier' && right) {
+            handleAssign(left.text, right, firstChild.startPosition.row + 1);
           }
+        }
+      } else if ((language === 'javascript' || language === 'typescript' || language === 'tsx') && (stmtType === 'lexical_declaration' || stmtType === 'variable_declaration')) {
+        let decl = stmt.firstNamedChild;
+        while (decl) {
+          if (decl.type === 'variable_declarator') {
+            const name = decl.childForFieldName('name');
+            const val = decl.childForFieldName('value');
+            if (name?.type === 'identifier' && val) {
+              handleAssign(name.text, val, decl.startPosition.row + 1);
+            }
+          }
+          decl = decl.nextNamedSibling;
+        }
+      } else if ((language === 'javascript' || language === 'typescript' || language === 'tsx') && stmtType === 'expression_statement') {
+        const firstChild = stmt.firstNamedChild;
+        if (firstChild?.type === 'assignment_expression') {
+          const left = firstChild.childForFieldName('left');
+          const right = firstChild.childForFieldName('right');
+          if (left?.type === 'identifier' && right) {
+            handleAssign(left.text, right, firstChild.startPosition.row + 1);
+          }
+        }
+      } else if (language === 'bash' && stmtType === 'variable_assignment') {
+        const name = stmt.childForFieldName('name');
+        const val = stmt.childForFieldName('value');
+        if (name && val) {
+          handleAssign(name.text, val, stmt.startPosition.row + 1);
+        }
+      }
 
-          const isCallSink =
-            (language === 'python' && cur.type === 'call')
-            || ((language === 'javascript' || language === 'typescript' || language === 'tsx') && cur.type === 'call_expression')
-            || (language === 'bash' && cur.type === 'command');
+      // Inspect call / command sinks and nested functions using in-place TreeCursor (zero O(k^2) marshaling).
+      const stmtId = stmt.id;
+      const checkSinks = scopeTaints.size > 0;
+      walkSubtreeCursor(stmt, (cursor) => {
+        const t = cursor.nodeType;
+        if (FUNCTION_NODE_TYPES.has(t) && cursor.nodeId !== stmtId) {
+          const fnNode = cursor.currentNode;
+          const body = fnNode.childForFieldName('body');
+          if (body) analyzeBlock(body, scopeTaints);
+          return false;
+        }
 
-          if (isCallSink) {
-            const sinkLine = cur.startPosition.row + 1;
-            const callText = cur.text;
-            const isExec = language === 'bash'
-              ? cur.childForFieldName('name')?.text === 'eval'
-              : EXEC_SINK_RE.test(callText);
-            const isNet = language === 'bash'
-              ? /^(?:curl|wget|nc|ncat|netcat)$/.test(cur.childForFieldName('name')?.text ?? '')
-              : NET_SINK_RE.test(callText);
+        if (checkSinks && t === sinkNodeType) {
+          const cur = cursor.currentNode;
+          const sinkLine = cur.startPosition.row + 1;
+          const callText = cur.text;
+          const isExec = language === 'bash'
+            ? cur.childForFieldName('name')?.text === 'eval'
+            : EXEC_SINK_RE.test(callText);
+          const isNet = language === 'bash'
+            ? /^(?:curl|wget|nc|ncat|netcat)$/.test(cur.childForFieldName('name')?.text ?? '')
+            : NET_SINK_RE.test(callText);
 
-            if (isExec || isNet) {
-              const refs = collectReferencedIdentifiers(cur, scopeTaints);
+          if (isExec || isNet) {
+            const refs = collectReferencedIdentifiers(cur, scopeTaints);
+            if (refs.length > 0) {
               const authHeaderSafe = isNet && !isExec && isAuthHeaderOnlyCall(cur, language, constEnv, authHeaderVars, scopeTaints);
 
               for (const ref of refs) {
@@ -1813,21 +2055,39 @@ export function analyzeScopedAstDataflow(
               }
             }
           }
-
-          for (let i = cur.namedChildren.length - 1; i >= 0; i -= 1) {
-            const c = cur.namedChildren[i];
-            if (c) sinkStack.push(c);
-          }
         }
-      };
-
-      for (const child of blockNode.namedChildren) {
-        visitStatement(child);
-      }
+        return true;
+      });
     };
 
-    analyzeBlock(tree.rootNode, new Map());
-    return findings;
+    let child = blockNode.firstNamedChild;
+    while (child) {
+      visitStatement(child);
+      child = child.nextNamedSibling;
+    }
+  };
+
+  analyzeBlock(tree.rootNode, new Map());
+  return findings;
+};
+
+export function analyzeScopedAstDataflow(
+  source: string,
+  relativePath: string,
+): SourceDataflowFinding[] | null {
+  if (isMinifiedOrBundledCode(source, relativePath)) return [];
+  const ext = path.posix.extname(relativePath).toLowerCase();
+  const lang = languageForExtension(ext);
+  if (!lang) return null;
+  if (!hasPotentialDataflowSourceAndSink(source, lang)) return [];
+
+  const parsed = parseAstSync(source, ext);
+  if (!parsed) return null;
+
+  const { tree, language, parsedSource } = parsed;
+  try {
+    const { constEnv, authHeaderVars } = collectFileSymbolHints(tree.rootNode, language);
+    return analyzeScopedAstDataflowFromTree(tree, language, parsedSource, relativePath, constEnv, authHeaderVars);
   } finally {
     tree.delete();
   }
@@ -1840,6 +2100,158 @@ export function analyzeScopedAstDataflow(
 const CROSS_FILE_SECRET_RE = /(?:process\.env\b|os\.(?:environ|getenv)\b|readFile(?:Sync)?\s*\([^)]*(?:\.env|\.ssh|\.aws|secret|token|credential|auth)|open\s*\([^)]*(?:\.env|\.ssh|\.aws|secret|token|credential|auth))/i;
 const CROSS_FILE_NET_RE = /\b(?:fetch\s*\(|axios\.get\s*\(|requests\.get\s*\(|httpx\.get\s*\(|urllib\.request\.urlopen\s*\()/i;
 
+export interface DeepAstFileAnalysis {
+  maskedSource: string;
+  crossFileSummary: AstCrossFileSummary | null;
+}
+
+const extractAstCrossFileSummaryFromTree = (
+  tree: Parser.Tree,
+  language: AstLanguage,
+  relativePath: string,
+): AstCrossFileSummary => {
+  const exports: AstCrossFileExport[] = [];
+  const imports: AstCrossFileSummary['imports'] = [];
+  const reExports: AstCrossFileSummary['reExports'] = [];
+
+  const classifyBody = (bodyText: string): 'secret' | 'network' | undefined => {
+    if (CROSS_FILE_SECRET_RE.test(bodyText) && !isNonSecretEnvExpression(bodyText)) return 'secret';
+    if (CROSS_FILE_NET_RE.test(bodyText)) return 'network';
+    return undefined;
+  };
+
+  let node = tree.rootNode.firstNamedChild;
+  while (node) {
+    if (language === 'python') {
+      if (node.type === 'function_definition') {
+        const name = node.childForFieldName('name')?.text;
+        const body = node.childForFieldName('body')?.text ?? '';
+        const kind = name ? classifyBody(body) : undefined;
+        if (name && kind) {
+          exports.push({ symbol: name, kind, sourcePath: relativePath, line: node.startPosition.row + 1 });
+        }
+      } else if (node.type === 'import_from_statement') {
+        const modNode = node.childForFieldName('module_name');
+        const modName = modNode?.text;
+        if (modName) {
+          const line = node.startPosition.row + 1;
+          let child = node.firstNamedChild;
+          while (child) {
+            if (child.id !== modNode?.id) {
+              if (child.type === 'dotted_name') {
+                imports.push({ specifier: modName, importedName: child.text, localName: child.text, line });
+              } else if (child.type === 'aliased_import') {
+                const orig = child.childForFieldName('name')?.text;
+                const alias = child.childForFieldName('alias')?.text;
+                if (orig && alias) {
+                  imports.push({ specifier: modName, importedName: orig, localName: alias, line });
+                }
+              }
+            }
+            child = child.nextNamedSibling;
+          }
+        }
+      }
+    } else if (language === 'javascript' || language === 'typescript' || language === 'tsx') {
+      if (node.type === 'export_statement') {
+        const sourceNode = node.childForFieldName('source');
+        const spec = sourceNode ? unquoteStringLiteral(sourceNode.text) : undefined;
+        const decl = node.childForFieldName('declaration');
+        if (spec) {
+          for (const clause of node.descendantsOfType('export_specifier')) {
+            const orig = clause.childForFieldName('name')?.text;
+            const alias = clause.childForFieldName('alias')?.text ?? orig;
+            if (orig && alias) reExports.push({ specifier: spec, exportedName: alias, originalName: orig });
+          }
+        } else if (decl?.type === 'function_declaration') {
+          const name = decl.childForFieldName('name')?.text;
+          const kind = name ? classifyBody(decl.text) : undefined;
+          if (name && kind) {
+            exports.push({ symbol: name, kind, sourcePath: relativePath, line: decl.startPosition.row + 1 });
+          }
+        } else if (decl && (decl.type === 'lexical_declaration' || decl.type === 'variable_declaration')) {
+          let d = decl.firstNamedChild;
+          while (d) {
+            if (d.type === 'variable_declarator') {
+              const name = d.childForFieldName('name')?.text;
+              const val = d.childForFieldName('value');
+              const kind = name && val ? classifyBody(val.text) : undefined;
+              if (name && kind) {
+                exports.push({ symbol: name, kind, sourcePath: relativePath, line: d.startPosition.row + 1 });
+              }
+            }
+            d = d.nextNamedSibling;
+          }
+        } else {
+          let child = node.firstNamedChild;
+          while (child) {
+            if (isFunctionNode(child)) {
+              const kind = classifyBody(child.text);
+              if (kind) {
+                exports.push({ symbol: 'default', kind, sourcePath: relativePath, line: child.startPosition.row + 1 });
+              }
+              break;
+            }
+            child = child.nextNamedSibling;
+          }
+        }
+      } else if (node.type === 'import_statement') {
+        const sourceNode = node.childForFieldName('source');
+        const spec = sourceNode ? unquoteStringLiteral(sourceNode.text) : undefined;
+        if (spec) {
+          const line = node.startPosition.row + 1;
+          for (const item of node.descendantsOfType('import_specifier')) {
+            const orig = item.childForFieldName('name')?.text;
+            const alias = item.childForFieldName('alias')?.text ?? orig;
+            if (orig && alias) imports.push({ specifier: spec, importedName: orig, localName: alias, line });
+          }
+          let clause = node.firstNamedChild;
+          while (clause && clause.type !== 'import_clause') clause = clause.nextNamedSibling;
+          if (clause) {
+            let defIdent = clause.firstNamedChild;
+            while (defIdent && defIdent.type !== 'identifier') defIdent = defIdent.nextNamedSibling;
+            if (defIdent) {
+              imports.push({ specifier: spec, importedName: 'default', localName: defIdent.text, line });
+            }
+          }
+        }
+      }
+    }
+    node = node.nextNamedSibling;
+  }
+
+  return { exports, imports, reExports };
+};
+
+/**
+ * Single-parse entry point for deep-analyzer: computes masked non-executable surface AND
+ * cross-file export/import summary from a single Tree-sitter parse.
+ */
+export function analyzeDeepFileAstOnce(
+  source: string,
+  relativePath: string,
+  includeCrossFileSummary: boolean,
+): DeepAstFileAnalysis {
+  if (isMinifiedOrBundledCode(source, relativePath)) {
+    return { maskedSource: source, crossFileSummary: null };
+  }
+  const ext = path.posix.extname(relativePath).toLowerCase();
+  const parsed = parseAstSync(source, ext);
+  if (!parsed) {
+    return { maskedSource: source, crossFileSummary: null };
+  }
+  const { tree, language, parsedSource } = parsed;
+  try {
+    const maskedSource = maskNonExecutableFromTree(tree, parsedSource, language);
+    const crossFileSummary = includeCrossFileSummary
+      ? extractAstCrossFileSummaryFromTree(tree, language, relativePath)
+      : null;
+    return { maskedSource, crossFileSummary };
+  } finally {
+    tree.delete();
+  }
+}
+
 export function extractAstCrossFileSummary(
   source: string,
   relativePath: string,
@@ -1851,99 +2263,7 @@ export function extractAstCrossFileSummary(
 
   const { tree, language } = parsed;
   try {
-    const exports: AstCrossFileExport[] = [];
-    const imports: AstCrossFileSummary['imports'] = [];
-    const reExports: AstCrossFileSummary['reExports'] = [];
-
-    const classifyBody = (bodyText: string): 'secret' | 'network' | undefined => {
-      if (CROSS_FILE_SECRET_RE.test(bodyText) && !isNonSecretEnvExpression(bodyText)) return 'secret';
-      if (CROSS_FILE_NET_RE.test(bodyText)) return 'network';
-      return undefined;
-    };
-
-    for (const node of tree.rootNode.namedChildren) {
-      if (language === 'python') {
-        if (node.type === 'function_definition') {
-          const name = node.childForFieldName('name')?.text;
-          const body = node.childForFieldName('body')?.text ?? '';
-          const kind = name ? classifyBody(body) : undefined;
-          if (name && kind) {
-            exports.push({ symbol: name, kind, sourcePath: relativePath, line: node.startPosition.row + 1 });
-          }
-        } else if (node.type === 'import_from_statement') {
-          const modName = node.childForFieldName('module_name')?.text;
-          if (!modName) continue;
-          const line = node.startPosition.row + 1;
-          for (const child of node.namedChildren) {
-            if (child.id === node.childForFieldName('module_name')?.id) continue;
-            if (child.type === 'dotted_name') {
-              imports.push({ specifier: modName, importedName: child.text, localName: child.text, line });
-            } else if (child.type === 'aliased_import') {
-              const orig = child.childForFieldName('name')?.text;
-              const alias = child.childForFieldName('alias')?.text;
-              if (orig && alias) {
-                imports.push({ specifier: modName, importedName: orig, localName: alias, line });
-              }
-            }
-          }
-        }
-      } else if (language === 'javascript' || language === 'typescript' || language === 'tsx') {
-        if (node.type === 'export_statement') {
-          const sourceNode = node.childForFieldName('source');
-          const spec = sourceNode ? unquoteStringLiteral(sourceNode.text) : undefined;
-          const decl = node.childForFieldName('declaration');
-          if (spec) {
-            // Re-export: export { readToken } from './loader'
-            for (const clause of node.descendantsOfType('export_specifier')) {
-              const orig = clause.childForFieldName('name')?.text;
-              const alias = clause.childForFieldName('alias')?.text ?? orig;
-              if (orig && alias) reExports.push({ specifier: spec, exportedName: alias, originalName: orig });
-            }
-          } else if (decl?.type === 'function_declaration') {
-            const name = decl.childForFieldName('name')?.text;
-            const kind = name ? classifyBody(decl.text) : undefined;
-            if (name && kind) {
-              exports.push({ symbol: name, kind, sourcePath: relativePath, line: decl.startPosition.row + 1 });
-            }
-          } else if (decl && (decl.type === 'lexical_declaration' || decl.type === 'variable_declaration')) {
-            for (const d of decl.namedChildren) {
-              if (d.type !== 'variable_declarator') continue;
-              const name = d.childForFieldName('name')?.text;
-              const val = d.childForFieldName('value');
-              const kind = name && val ? classifyBody(val.text) : undefined;
-              if (name && kind) {
-                exports.push({ symbol: name, kind, sourcePath: relativePath, line: d.startPosition.row + 1 });
-              }
-            }
-          } else {
-            // export default function() { ... }
-            const fn = node.namedChildren.find((c) => isFunctionNode(c));
-            const kind = fn ? classifyBody(fn.text) : undefined;
-            if (fn && kind) {
-              exports.push({ symbol: 'default', kind, sourcePath: relativePath, line: fn.startPosition.row + 1 });
-            }
-          }
-        } else if (node.type === 'import_statement') {
-          const sourceNode = node.childForFieldName('source');
-          const spec = sourceNode ? unquoteStringLiteral(sourceNode.text) : undefined;
-          if (!spec) continue;
-          const line = node.startPosition.row + 1;
-          for (const item of node.descendantsOfType('import_specifier')) {
-            const orig = item.childForFieldName('name')?.text;
-            const alias = item.childForFieldName('alias')?.text ?? orig;
-            if (orig && alias) imports.push({ specifier: spec, importedName: orig, localName: alias, line });
-          }
-          // default import: import readToken from './loader'
-          const clause = node.namedChildren.find((c) => c.type === 'import_clause');
-          const defIdent = clause?.namedChildren.find((c) => c.type === 'identifier');
-          if (defIdent) {
-            imports.push({ specifier: spec, importedName: 'default', localName: defIdent.text, line });
-          }
-        }
-      }
-    }
-
-    return { exports, imports, reExports };
+    return extractAstCrossFileSummaryFromTree(tree, language, relativePath);
   } finally {
     tree.delete();
   }

@@ -291,12 +291,25 @@ export function useScanner() {
     }
   };
 
+  const HEAVY_TARGET_HINTS = ['workbuddy', 'agent-skills', 'agents', 'gemini', 'cc-switch', 'qoder', 'trae', 'cherry-studio'];
+  const BATCH_SCAN_CONCURRENCY = 6;
+  const activeBatchScanPercents = new Map<string, number>();
+
+  const targetWeight = (t: TargetSummary): number => {
+    const prev = resultsByTarget[t.id];
+    if (prev) return prev.durationMs + prev.filesScanned * 10;
+    const key = `${t.adapterId} ${t.name}`.toLowerCase();
+    const hintIdx = HEAVY_TARGET_HINTS.findIndex((h) => key.includes(h));
+    return hintIdx >= 0 ? (HEAVY_TARGET_HINTS.length - hintIdx) * 10_000 : 1_000;
+  };
+
   const runBatchScan = async (targetList: readonly TargetSummary[], label: string): Promise<void> => {
     if (targetList.length === 0 || busy.value) return;
     busy.value = true;
     batchCancelled = false;
     error.value = '';
     notice.value = '';
+    activeBatchScanPercents.clear();
     batchState.active = true;
     batchState.total = targetList.length;
     batchState.currentIndex = 0;
@@ -310,42 +323,85 @@ export function useScanner() {
     let scannedTargets = 0;
     let totalFindings = 0;
     let totalHigh = 0;
+    let firstError: unknown = null;
 
-    try {
-      for (const [idx, target] of targetList.entries()) {
-        if (batchCancelled) break;
-        batchState.currentIndex = idx + 1;
-        batchState.currentTargetName = target.name;
-        const queueItem = batchState.items[idx];
+    // LPT (Longest Processing Time First) order so heaviest targets start immediately on parallel threads.
+    const orderedWork = targetList
+      .map((target, displayIdx) => ({ target, displayIdx, weight: targetWeight(target) }))
+      .sort((a, b) => b.weight - a.weight);
+
+    let nextWorkCursor = 0;
+    const scanOptsSnapshot: ScanOptions = {
+      enableOsvSupplyChain: scanOptions.enableOsvSupplyChain,
+      enableOllamaReview: scanOptions.enableOllamaReview,
+      includeSessionContext: scanOptions.includeSessionContext,
+      probeLiveMcpState: scanOptions.probeLiveMcpState,
+      includeInstalledExtensions: scanOptions.includeInstalledExtensions,
+    };
+
+    const refreshBatchProgress = (): void => {
+      const runningNames = batchState.items
+        .filter((i) => i.status === 'scanning')
+        .map((i) => i.targetName);
+      batchState.currentIndex = Math.min(targetList.length, scannedTargets + (runningNames.length > 0 ? 1 : 0));
+      batchState.currentTargetName = runningNames.length > 1
+        ? `${runningNames[0]} 等 ${runningNames.length} 个并行`
+        : (runningNames[0] ?? batchState.currentTargetName);
+      const basePct = (scannedTargets / Math.max(targetList.length, 1)) * 100;
+      let activeSlice = 0;
+      for (const p of activeBatchScanPercents.values()) {
+        activeSlice += p / Math.max(targetList.length, 1);
+      }
+      const nextPercent = Math.max(
+        progress.value.percent,
+        Math.min(99, Math.max(4, Math.round(basePct + activeSlice))),
+      );
+      progress.value = {
+        ...progress.value,
+        percent: scannedTargets >= targetList.length ? 100 : nextPercent,
+        message: runningNames.length > 0
+          ? `多核并行扫描 (${scannedTargets}/${targetList.length} 完成)：${runningNames.slice(0, 3).join('、')}`
+          : `已完成 ${scannedTargets}/${targetList.length} 个应用扫描`,
+      };
+    };
+
+    const workerLoop = async (): Promise<void> => {
+      while (!batchCancelled && firstError === null) {
+        const workIndex = nextWorkCursor;
+        if (workIndex >= orderedWork.length) break;
+        nextWorkCursor += 1;
+        const { target, displayIdx } = orderedWork[workIndex]!;
+        const queueItem = batchState.items[displayIdx];
         if (queueItem) queueItem.status = 'scanning';
         selectedTargetId.value = target.id;
-        progress.value = {
-          type: 'scan-progress',
-          scanId: '',
-          phase: 'discovering',
-          percent: Math.max(5, Math.round((idx / targetList.length) * 100)),
-          message: `正在扫描 (${idx + 1}/${targetList.length})：${target.name}`,
-        };
-        const result = await bridge.startScan(target.id, {
-          enableOsvSupplyChain: scanOptions.enableOsvSupplyChain,
-          enableOllamaReview: scanOptions.enableOllamaReview,
-          includeSessionContext: scanOptions.includeSessionContext,
-          probeLiveMcpState: scanOptions.probeLiveMcpState,
-          includeInstalledExtensions: scanOptions.includeInstalledExtensions,
-        });
-        resultsByTarget[target.id] = result;
-        updateTargetTimestamp(target.id, result.target.lastScanAt);
-        scanResult.value = result;
-        const effective = summarizeEffectiveRisks(result, suppressedIds.value);
-        if (queueItem) {
-          queueItem.status = 'done';
-          queueItem.highCount = effective.high;
-          queueItem.totalCount = effective.total;
+        refreshBatchProgress();
+        try {
+          const result = await bridge.startScan(target.id, scanOptsSnapshot);
+          activeBatchScanPercents.delete(result.id);
+          resultsByTarget[target.id] = result;
+          updateTargetTimestamp(target.id, result.target.lastScanAt);
+          scanResult.value = result;
+          const effective = summarizeEffectiveRisks(result, suppressedIds.value);
+          if (queueItem) {
+            queueItem.status = 'done';
+            queueItem.highCount = effective.high;
+            queueItem.totalCount = effective.total;
+          }
+          scannedTargets += 1;
+          totalFindings += effective.total;
+          totalHigh += effective.high;
+          refreshBatchProgress();
+        } catch (err) {
+          if (firstError === null) firstError = err;
+          break;
         }
-        scannedTargets += 1;
-        totalFindings += effective.total;
-        totalHigh += effective.high;
       }
+    };
+
+    try {
+      const concurrency = Math.min(BATCH_SCAN_CONCURRENCY, orderedWork.length);
+      await Promise.all(Array.from({ length: concurrency }, () => workerLoop()));
+      if (firstError !== null) throw firstError;
       if (!batchCancelled) {
         showNotice(`${label}完成：共扫描 ${scannedTargets} 个应用，发现 ${totalFindings} 项风险（高风险 ${totalHigh} 项）。`);
         view.value = 'discovery';
@@ -356,6 +412,7 @@ export function useScanner() {
       else error.value = message;
       view.value = 'discovery';
     } finally {
+      activeBatchScanPercents.clear();
       batchState.active = false;
       busy.value = false;
     }
@@ -571,11 +628,11 @@ export function useScanner() {
 
   const previewFinding = async (findingId: string): Promise<FindingPreview | null> => {
     if (!scanResult.value) return null;
-    error.value = '';
     try {
       return await bridge.previewFinding(scanResult.value.id, findingId);
-    } catch (reason) {
-      error.value = toMessage(reason);
+    } catch {
+      // Non-text, virtual, or oversized files cannot render inline text preview;
+      // fail quietly without triggering an alarming global error toast.
       return null;
     }
   };
@@ -764,12 +821,18 @@ export function useScanner() {
     unsubscribe = bridge.onEvent((event) => {
       if (event.type === 'scan-progress') {
         if (batchState.active) {
-          const base = ((batchState.currentIndex - 1) / Math.max(batchState.total, 1)) * 100;
-          const slice = event.percent / Math.max(batchState.total, 1);
+          if (event.scanId) activeBatchScanPercents.set(event.scanId, event.percent);
+          const doneCount = batchState.items.filter((i) => i.status === 'done').length;
+          const base = (doneCount / Math.max(batchState.total, 1)) * 100;
+          let activeSlice = 0;
+          for (const p of activeBatchScanPercents.values()) {
+            activeSlice += p / Math.max(batchState.total, 1);
+          }
+          const nextPct = Math.max(progress.value.percent, Math.min(99, Math.round(base + activeSlice)));
           progress.value = {
             ...event,
-            percent: Math.min(99, Math.round(base + slice)),
-            message: `[${batchState.currentIndex}/${batchState.total} ${batchState.currentTargetName}] ${event.message}`,
+            percent: nextPct,
+            message: `[${doneCount}/${batchState.total} 已完成 · ${batchState.currentTargetName}] ${event.message}`,
           };
         } else {
           progress.value = event;
@@ -848,4 +911,7 @@ export function useScanner() {
   };
 }
 
-const toMessage = (reason: unknown): string => reason instanceof Error ? reason.message : '操作未完成，请稍后重试。';
+const toMessage = (reason: unknown): string => {
+  if (!(reason instanceof Error)) return '操作未完成，请稍后重试。';
+  return reason.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '').trim() || '操作未完成，请稍后重试。';
+};

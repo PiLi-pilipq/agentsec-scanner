@@ -1,10 +1,12 @@
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import * as zlib from 'node:zlib';
 
 import type { FindingPreview, FindingPreviewLine, ScanResult } from '../shared/contracts';
 import type { InternalTarget } from './discovery';
 
 const MAX_PREVIEW_FILE_BYTES = 2 * 1024 * 1024;
+const COMPRESSED_TEXT_LOG_RE = /\.(?:jsonl?|log|txt|md)\.(?:zst|gz)$/i;
 const CONTEXT_BEFORE = 12;
 const CONTEXT_AFTER = 16;
 const MAX_LINE_CHARS = 400;
@@ -126,7 +128,8 @@ export async function buildFindingPreview(
 
   const filePath = await resolveSafeFindingPath(target, finding.evidence.relativePath);
   const ext = path.extname(filePath).toLowerCase();
-  if (NON_TEXT_EXTENSIONS.has(ext)) {
+  const isCompressedTextLog = COMPRESSED_TEXT_LOG_RE.test(filePath);
+  if (!isCompressedTextLog && NON_TEXT_EXTENSIONS.has(ext)) {
     throw new Error(`该文件（${ext || '二进制'}）不是纯文本文档，建议使用“在文件夹中定位”核实。`);
   }
 
@@ -135,7 +138,29 @@ export async function buildFindingPreview(
     throw new Error('该文档超过 2 MiB 在线预览上限，请使用“在文件夹中定位”通过本地编辑器查看。');
   }
 
-  const raw = await readFile(filePath, 'utf8');
+  let raw: string;
+  if (isCompressedTextLog) {
+    const buf = await readFile(filePath);
+    if (filePath.toLowerCase().endsWith('.zst')) {
+      const zstdDecompress = (zlib as { zstdDecompressSync?: (b: Buffer, opts?: { maxOutputLength?: number }) => Buffer }).zstdDecompressSync;
+      if (typeof zstdDecompress !== 'function') {
+        throw new Error('当前 Node.js 运行时不支持 Zstd 解压预览，请使用“在文件夹中定位”核实。');
+      }
+      try {
+        raw = zstdDecompress(buf, { maxOutputLength: MAX_PREVIEW_FILE_BYTES }).toString('utf8');
+      } catch {
+        throw new Error('该压缩会话解压后超过 2 MiB 预览上限或格式异常，请使用“在文件夹中定位”查看。');
+      }
+    } else {
+      try {
+        raw = zlib.gunzipSync(buf, { maxOutputLength: MAX_PREVIEW_FILE_BYTES }).toString('utf8');
+      } catch {
+        throw new Error('该压缩会话解压后超过 2 MiB 预览上限或格式异常，请使用“在文件夹中定位”查看。');
+      }
+    }
+  } else {
+    raw = await readFile(filePath, 'utf8');
+  }
   if (raw.includes('\u0000')) {
     throw new Error('检测到二进制内容，无法以纯文本方式预览，请使用“在文件夹中定位”核实。');
   }

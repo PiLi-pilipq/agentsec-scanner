@@ -36,6 +36,7 @@ import {
   isPlatformNotApplicableDegradation,
   isStandaloneCapabilityNotice,
 } from '../utils/score';
+import AgentAvatar from './AgentAvatar.vue';
 
 const props = defineProps<{
   result: ScanResult;
@@ -77,11 +78,6 @@ const recipeActionLabels: Record<string, string> = {
 };
 const recipeButtonLabel = (recipeId: string | undefined): string =>
   (recipeId ? recipeActionLabels[recipeId] : undefined) ?? '预览修复';
-const findingFixabilityLabel = (finding: Finding): string => {
-  if (finding.fixability === 'safe') return '可自动修复';
-  if (finding.recipeId) return '支持预览修复';
-  return finding.fixability === 'manual' ? '需手动处理' : '查看建议';
-};
 const analyzerStatusLabel: Record<AnalyzerStatus, string> = { completed: '已完成', degraded: '已降级', skipped: '未启用' };
 const verdictLabel: Record<LlmSemanticReview['verdict'], string> = {
   confirmed: '本地模型判定：高置信真实风险',
@@ -337,7 +333,7 @@ const scoreTone = computed<'clean' | 'medium' | 'high' | 'empty'>(() => {
 });
 
 const scoreDashOffset = computed(() => {
-  const circumference = 2 * Math.PI * 26;
+  const circumference = 2 * Math.PI * 20;
   return circumference * (1 - securityScore.value / 100);
 });
 
@@ -561,29 +557,31 @@ watch(
 
 <template>
   <section class="results-view">
-    <header class="results-hero">
+    <header class="results-hero compact">
       <div class="hero-score-block">
-        <div class="score-ring-wrap" :class="scoreTone" :aria-label="`安全评分 ${securityScore}`">
-          <svg viewBox="0 0 64 64" class="score-ring-svg">
-            <circle class="score-ring-bg" cx="32" cy="32" r="26" />
+        <div class="score-ring-wrap compact" :class="scoreTone" :aria-label="`安全评分 ${securityScore}`">
+          <svg viewBox="0 0 48 48" class="score-ring-svg">
+            <circle class="score-ring-bg" cx="24" cy="24" r="20" />
             <circle
               class="score-ring-fg"
-              cx="32"
-              cy="32"
-              r="26"
-              :stroke-dasharray="2 * Math.PI * 26"
+              cx="24"
+              cy="24"
+              r="20"
+              :stroke-dasharray="2 * Math.PI * 20"
               :stroke-dashoffset="scoreDashOffset"
             />
           </svg>
           <span class="score-ring-num">{{ isEmptyScan ? '—' : securityScore }}</span>
         </div>
-        <div>
+        <div class="hero-copy-stack">
           <div class="hero-title-row">
+            <AgentAvatar :name="result.target.name" :adapter-id="result.target.adapterId" size="sm" />
+            <span class="hero-target-name">{{ result.target.name }}</span>
+            <span class="hero-sep">/</span>
             <h1>{{ headerTitle }}</h1>
-            <span class="mono-pill">{{ result.target.name }}</span>
           </div>
           <p class="hero-subtitle">
-            已检查 {{ result.filesScanned }} / {{ result.coverage.filesDiscovered }} 个文件 · 耗时 {{ durationLabel }}<template v-if="activeCounts.notices > 0"> · <button type="button" class="inline-link-btn" @click="activeTab = 'findings'; severityFilter = 'notices'">另有 {{ activeCounts.notices }} 项常规联网提示</button></template><template v-if="(result.trustedSuppressedCount ?? 0) > 0"> · <button type="button" class="inline-link-btn" @click="emit('open-security-center', 'trust')">已信任跳过 {{ result.trustedSuppressedCount }} 项</button></template>
+            已检查 {{ result.filesScanned }} 文件 · {{ durationLabel }}<template v-if="isPartialCoverage && !isEmptyScan"> · <button type="button" class="inline-coverage-chip" @click="activeTab = activeTab === 'engines' ? 'findings' : 'engines'"><CircleAlert :size="12" />部分扫描（跳过 {{ result.coverage.filesSkipped }} 文件）</button></template><template v-if="activeCounts.notices > 0"> · <button type="button" class="inline-link-btn" @click="activeTab = 'findings'; severityFilter = 'notices'">{{ activeCounts.notices }} 项联网提示</button></template><template v-if="(result.trustedSuppressedCount ?? 0) > 0"> · <button type="button" class="inline-link-btn" @click="emit('open-security-center', 'trust')">已信任 {{ result.trustedSuppressedCount }} 项</button></template>
           </p>
         </div>
       </div>
@@ -595,44 +593,41 @@ watch(
           :disabled="busy"
           @click="emit('return-latest')"
         >
-          <RotateCcw :size="15" />返回最新报告
+          <RotateCcw :size="14" />返回最新报告
         </button>
         <button
           v-else-if="activeCounts.actionable > 0"
-          class="primary-action glow-btn"
+          class="primary-action"
           type="button"
           title="打开批量修复向导：安全修复默认勾选，涉及权限变更或隔离的操作需手动确认"
           :disabled="busy"
           @click="emit('open-batch-wizard')"
         >
-          <Wrench :size="15" />一键修复向导 ({{ activeCounts.actionable }})
+          <Wrench :size="14" />一键修复向导 ({{ activeCounts.actionable }})
         </button>
         <button class="secondary-action" type="button" :disabled="busy" @click="emit('export-sarif')">
-          <Download :size="15" />导出报告
+          <Download :size="14" />导出报告
         </button>
       </div>
     </header>
 
-    <div v-if="isHistoricalSnapshot" class="coverage-notice">
-      <Info :size="17" />
-      <div>
-        <b>当前正在浏览历史扫描快照（只读模式）</b>
-        <span>为防止基于过期报告误改当前配置，历史快照已隐藏直接修改与信任按钮；如需执行修复请先返回最新报告或重新扫描。</span>
-      </div>
+    <div v-if="isHistoricalSnapshot" class="coverage-notice compact">
+      <Info :size="15" />
+      <span><b>历史快照（只读）</b> · 为防止基于过期报告误改当前配置，已隐藏修改与信任操作。</span>
       <button type="button" class="link-btn" @click="emit('return-latest')">返回最新报告</button>
     </div>
 
     <div v-if="lastFixFeedback && lastFixFeedback.targetId === result.target.id && !isHistoricalSnapshot" class="closure-banner" role="status">
-      <ShieldCheck :size="19" />
+      <ShieldCheck :size="18" />
       <div class="closure-banner-body">
         <b>
           修复完成并已重新扫描
           <span class="score-jump-pill">
-            安全评分 {{ lastFixFeedback.beforeScore }} → {{ lastFixFeedback.afterScore }}
+            评分 {{ lastFixFeedback.beforeScore }} → {{ lastFixFeedback.afterScore }}
             <template v-if="lastFixFeedback.afterScore > lastFixFeedback.beforeScore"> (+{{ lastFixFeedback.afterScore - lastFixFeedback.beforeScore }})</template>
           </span>
         </b>
-        <span>{{ lastFixFeedback.message }}<template v-if="lastFixFeedback.resolvedCount > 0"> 已确认解决 {{ lastFixFeedback.resolvedCount }} 项风险。</template></span>
+        <span>{{ lastFixFeedback.message }}<template v-if="lastFixFeedback.resolvedCount > 0"> 已解决 {{ lastFixFeedback.resolvedCount }} 项风险。</template></span>
       </div>
       <div class="closure-banner-actions">
         <button
@@ -642,14 +637,14 @@ watch(
           :disabled="busy"
           @click="emit('undo-last-fix')"
         >
-          <CornerUpLeft :size="14" />一键撤回
+          <CornerUpLeft :size="13" />撤回
         </button>
         <button
           type="button"
           class="link-btn"
           @click="emit('open-security-center', 'quarantine')"
         >
-          查看隔离与信任
+          隔离与信任
         </button>
         <button type="button" class="icon-ghost-btn" aria-label="关闭提示" @click="emit('dismiss-feedback')">
           <X :size="14" />
@@ -657,63 +652,24 @@ watch(
       </div>
     </div>
 
-    <div v-if="isEmptyScan" class="coverage-notice empty-scan-alert">
-      <AlertTriangle :size="17" />
-      <div>
-        <b>目录为空或未发现相关配置文件（已检查 0 个文件）</b>
-        <span>该目录未发现可供检查的配置文件、Skill 扩展、MCP 清单或记忆库，暂无法评估安全状态。</span>
-      </div>
+    <div v-if="isEmptyScan" class="coverage-notice empty-scan-alert compact">
+      <AlertTriangle :size="15" />
+      <span><b>未发现可检查的配置文件（0 文件）</b> · 目录为空或仅含缓存文件，暂无法评估安全状态。</span>
     </div>
 
-    <div v-else-if="isPartialCoverage" class="coverage-notice">
-      <CircleAlert :size="17" />
-      <div>
-        <b>
-          本次为部分扫描：已跳过 {{ result.coverage.filesSkipped }} 个超大、非文本或超出上限的文件<template v-if="incompleteCoreAnalyzers.length > 0">，{{ incompleteCoreAnalyzers.length }} 项检测模块未完整执行</template>
-        </b>
-        <span>
-          <template v-if="activeCounts.total === 0">因存在未检查范围，本次安全评分暂不显示满分；可点击右侧查看跳过文件分类与详情。</template>
-          <template v-else>跳过项通常为缓存、二进制文件或体积过大的依赖文件；可点击右侧查看具体原因。</template>
-        </span>
-      </div>
-      <button type="button" class="link-btn" @click="activeTab = activeTab === 'engines' ? 'findings' : 'engines'">
-        {{ activeTab === 'engines' ? '返回风险清单' : '查看未检原因' }}
-      </button>
-    </div>
-
-    <div class="risk-strip four-col">
-      <button type="button" class="risk-metric-btn" :class="{ active: severityFilter === 'high' && activeTab === 'findings' }" @click="activeTab = 'findings'; severityFilter = severityFilter === 'high' ? 'all' : 'high'">
-        <span class="risk-dot high" /><span>高风险</span><b>{{ activeCounts.high }}</b>
-      </button>
-      <button type="button" class="risk-metric-btn" :class="{ active: severityFilter === 'medium' && activeTab === 'findings' }" @click="activeTab = 'findings'; severityFilter = severityFilter === 'medium' ? 'all' : 'medium'">
-        <span class="risk-dot medium" /><span>中风险</span><b>{{ activeCounts.medium }}</b>
-      </button>
-      <button type="button" class="risk-metric-btn" :class="{ active: severityFilter === 'low' && activeTab === 'findings' }" @click="activeTab = 'findings'; severityFilter = severityFilter === 'low' ? 'all' : 'low'">
-        <span class="risk-dot low" /><span>低风险</span><b>{{ activeCounts.low }}</b>
-      </button>
-      <button
-        type="button"
-        class="risk-metric-btn"
-        :class="{ active: severityFilter === 'suppressed' && activeTab === 'findings' }"
-        @click="suppressedFindingsCount === 0 && (result.trustedSuppressedCount ?? 0) > 0 ? emit('open-security-center', 'trust') : (activeTab = 'findings', severityFilter = severityFilter === 'suppressed' ? 'all' : 'suppressed')"
-      >
-        <EyeOff :size="15" /><span>已信任/忽略</span><b>{{ suppressedFindingsCount + (result.trustedSuppressedCount ?? 0) }}</b>
-      </button>
-    </div>
-
-    <div class="result-tabs-bar">
+    <div class="result-tabs-bar unified">
       <div class="result-tabs" role="tablist">
         <button type="button" class="result-tab" :class="{ active: activeTab === 'findings' }" @click="activeTab = 'findings'">
           <ShieldAlert :size="14" />风险清单 <span>{{ activeCounts.total }}</span>
         </button>
         <button v-if="hasDiffChanges && result.diff" type="button" class="result-tab" :class="{ active: activeTab === 'diff' }" @click="activeTab = 'diff'">
-          <CheckCircle2 :size="14" />较上次变化 <span>+{{ result.diff.counts.new }} / -{{ result.diff.counts.resolved }}</span>
+          <CheckCircle2 :size="14" />变化 <span>+{{ result.diff.counts.new }}/-{{ result.diff.counts.resolved }}</span>
         </button>
         <button v-if="hasInventoryArtifacts" type="button" class="result-tab" :class="{ active: activeTab === 'inventory' }" @click="activeTab = 'inventory'">
           <Layers :size="14" />资产与权限 <span>{{ inventoryTotal }}</span>
         </button>
         <button v-if="owaspBreakdown.length > 0" type="button" class="result-tab" :class="{ active: activeTab === 'owasp' }" @click="activeTab = 'owasp'">
-          <BarChart3 :size="14" />OWASP 合规分布 <span>{{ owaspBreakdown.length }}</span>
+          <BarChart3 :size="14" />OWASP <span>{{ owaspBreakdown.length }}</span>
         </button>
         <button type="button" class="result-tab" :class="{ active: activeTab === 'engines' }" @click="activeTab = 'engines'">
           <Cpu :size="14" />检测引擎 <span>{{ result.coverage.analyzers.length }}</span>
@@ -721,8 +677,46 @@ watch(
       </div>
 
       <div v-if="activeTab === 'findings'" class="triage-controls">
+        <div class="sev-inline-bar" role="group" aria-label="按风险等级筛选">
+          <button
+            type="button"
+            class="sev-filter-pill high"
+            :class="{ active: severityFilter === 'high' }"
+            @click="severityFilter = severityFilter === 'high' ? 'all' : 'high'"
+          >
+            <span class="risk-dot high" />高 <b>{{ activeCounts.high }}</b>
+          </button>
+          <button
+            type="button"
+            class="sev-filter-pill medium"
+            :class="{ active: severityFilter === 'medium' }"
+            @click="severityFilter = severityFilter === 'medium' ? 'all' : 'medium'"
+          >
+            <span class="risk-dot medium" />中 <b>{{ activeCounts.medium }}</b>
+          </button>
+          <button
+            type="button"
+            class="sev-filter-pill low"
+            :class="{ active: severityFilter === 'low' }"
+            @click="severityFilter = severityFilter === 'low' ? 'all' : 'low'"
+          >
+            <span class="risk-dot low" />低 <b>{{ activeCounts.low }}</b>
+          </button>
+          <button
+            v-if="suppressedFindingsCount + (result.trustedSuppressedCount ?? 0) > 0 || severityFilter === 'suppressed'"
+            type="button"
+            class="sev-filter-pill muted"
+            :class="{ active: severityFilter === 'suppressed' }"
+            @click="suppressedFindingsCount === 0 && (result.trustedSuppressedCount ?? 0) > 0 ? emit('open-security-center', 'trust') : (severityFilter = severityFilter === 'suppressed' ? 'all' : 'suppressed')"
+          >
+            <EyeOff :size="11" />忽略 <b>{{ suppressedFindingsCount + (result.trustedSuppressedCount ?? 0) }}</b>
+          </button>
+        </div>
+
+        <span class="toolbar-v-sep" aria-hidden="true" />
+
         <div class="chip-bar compact">
-          <button type="button" class="filter-chip" :class="{ active: categoryFilter === 'all' && severityFilter !== 'fixable' && severityFilter !== 'notices' }" @click="categoryFilter = 'all'; if (severityFilter === 'fixable' || severityFilter === 'notices') severityFilter = 'all'">全部</button>
+          <button type="button" class="filter-chip" :class="{ active: categoryFilter === 'all' && severityFilter === 'all' && !owaspFilter }" @click="categoryFilter = 'all'; severityFilter = 'all'; owaspFilter = ''">全部</button>
           <button
             v-if="activeCounts.actionable > 0"
             type="button"
@@ -889,20 +883,18 @@ watch(
             <div class="inspector-top">
               <div class="inspector-badges">
                 <span class="severity-label" :class="selectedFinding.severity">{{ severityLabel[selectedFinding.severity] }}</span>
-                <span v-if="isNewFinding(selectedFinding)" class="kind-tag diff-new-tag">本次新增</span>
                 <span class="kind-tag">{{ categoryLabel[selectedFinding.category] }}</span>
-                <span class="kind-tag" :class="{ 'remediation-ready-tag': Boolean(selectedFinding.recipeId) }">{{ findingFixabilityLabel(selectedFinding) }}</span>
-                <code class="rule-inline-code">{{ selectedFinding.ruleId }}</code>
+                <span v-if="isNewFinding(selectedFinding)" class="kind-tag diff-new-tag">新增</span>
                 <button
                   type="button"
-                  class="copy-mini-btn"
+                  class="rule-copy-chip"
                   :class="{ copied: copiedField === 'ruleId' }"
-                  title="复制规则 ID"
+                  title="点击复制规则编号"
                   @click="copyText('ruleId', selectedFinding.ruleId)"
                 >
+                  <code>{{ selectedFinding.ruleId }}</code>
                   <Check v-if="copiedField === 'ruleId'" :size="11" />
                   <Copy v-else :size="11" />
-                  {{ copiedField === 'ruleId' ? '已复制' : '复制' }}
                 </button>
               </div>
               <div v-if="!isHistoricalSnapshot" class="inspector-actions">
@@ -913,7 +905,7 @@ watch(
                   :disabled="busy"
                   @click="emit('remediate-finding', selectedFinding.id)"
                 >
-                  <Wrench :size="14" />{{ recipeButtonLabel(selectedFinding.recipeId) }}
+                  <Wrench :size="13" />{{ recipeButtonLabel(selectedFinding.recipeId) }}
                 </button>
 
                 <button
@@ -922,7 +914,7 @@ watch(
                   class="suppress-btn restored"
                   @click="emit('toggle-suppress', selectedFinding.id)"
                 >
-                  <Eye :size="14" />恢复关注
+                  <Eye :size="13" />恢复关注
                 </button>
 
                 <div v-else ref="trustMenuWrap" class="trust-dropdown-wrap">
@@ -934,7 +926,7 @@ watch(
                     :disabled="busy"
                     @click="trustMenuOpen = !trustMenuOpen"
                   >
-                    <ShieldCheck :size="14" />信任 / 忽略 <ChevronDown :size="13" />
+                    <ShieldCheck :size="13" />信任 / 忽略 <ChevronDown :size="12" />
                   </button>
                   <div v-if="trustMenuOpen" class="trust-dropdown-menu" role="menu">
                     <button
@@ -984,49 +976,47 @@ watch(
             <p class="inspector-explain">{{ selectedFinding.explanation }}</p>
 
             <div class="inspector-section">
-              <div class="inspector-section-head">
-                <span class="inspector-label">位置与证据</span>
+              <div class="inspector-location-bar">
+                <div class="location-path-main">
+                  <FileCode2 :size="14" class="location-icon" />
+                  <span class="location-path-text" :title="selectedFinding.evidence.relativePath">{{ selectedFinding.evidence.relativePath }}</span>
+                  <span v-if="selectedFinding.evidence.selector" class="location-selector-chip">{{ selectedFinding.evidence.selector }}</span>
+                </div>
                 <div class="evidence-tools">
+                  <button
+                    type="button"
+                    class="evidence-tool-btn"
+                    :class="{ copied: copiedField === 'path' }"
+                    title="复制文件路径"
+                    @click="copyText('path', selectedFinding.evidence.relativePath)"
+                  >
+                    <Check v-if="copiedField === 'path'" :size="12" />
+                    <Copy v-else :size="12" />
+                    {{ copiedField === 'path' ? '已复制' : '复制' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="evidence-tool-btn"
+                    title="在系统文件夹中打开"
+                    @click="emit('reveal-finding', selectedFinding.id)"
+                  >
+                    <FolderOpen :size="12" />定位
+                  </button>
                   <button
                     type="button"
                     class="evidence-tool-btn"
                     :disabled="previewLoading"
                     @click="toggleCodePreview(selectedFinding.id)"
                   >
-                    <FileCode2 :size="13" />
-                    {{ previewLoading ? '读取中…' : (!previewCollapsed && activePreview?.findingId === selectedFinding.id) ? '收起文件上下文' : '展开文件上下文' }}
-                  </button>
-                  <button
-                    type="button"
-                    class="evidence-tool-btn"
-                    @click="emit('reveal-finding', selectedFinding.id)"
-                  >
-                    <FolderOpen :size="13" />在文件夹中定位
+                    {{ previewLoading ? '读取中…' : (!previewCollapsed && activePreview?.findingId === selectedFinding.id) ? '收起源码' : '展开源码' }}
                   </button>
                 </div>
               </div>
-              <dl class="inspector-meta-grid">
-                <dt>文件路径</dt>
-                <dd class="meta-value-inline">
-                  <span>{{ selectedFinding.evidence.relativePath }}</span>
-                  <button
-                    type="button"
-                    class="copy-mini-btn"
-                    :class="{ copied: copiedField === 'path' }"
-                    @click="copyText('path', selectedFinding.evidence.relativePath)"
-                  >
-                    <Check v-if="copiedField === 'path'" :size="11" />
-                    <Copy v-else :size="11" />
-                    {{ copiedField === 'path' ? '已复制' : '复制路径' }}
-                  </button>
-                </dd>
-                <dt v-if="selectedFinding.evidence.selector">命中位置</dt><dd v-if="selectedFinding.evidence.selector">{{ selectedFinding.evidence.selector }}</dd>
-                <dt>风险摘要</dt><dd>{{ selectedFinding.evidence.summary }}</dd>
-              </dl>
+              <p class="evidence-summary-line">{{ selectedFinding.evidence.summary }}</p>
 
               <div v-if="!previewCollapsed && activePreview && activePreview.findingId === selectedFinding.id" class="code-preview-box">
                 <div class="code-preview-head">
-                  <span>文件上下文（第 {{ activePreview.startLine }}–{{ activePreview.endLine }} 行 / 共 {{ activePreview.totalLines }} 行）</span>
+                  <span>第 {{ activePreview.startLine }}–{{ activePreview.endLine }} 行 / 共 {{ activePreview.totalLines }} 行</span>
                   <span v-if="activePreview.redacted" class="kind-tag">敏感信息已脱敏</span>
                 </div>
                 <div class="code-preview-lines" role="region" aria-label="告警原文上下文">

@@ -4,7 +4,6 @@ import {
   CornerUpLeft,
   FileText,
   Fingerprint,
-  History,
   PackageX,
   ShieldCheck,
   Sparkles,
@@ -13,6 +12,7 @@ import {
 import { computed, ref, watch } from 'vue';
 import type { QuarantineItem, RemediationTransaction, ScanResult, TrustEntry } from '../../shared/contracts';
 import type { HistoryTab } from '../composables/use-scanner';
+import AgentAvatar from './AgentAvatar.vue';
 
 const props = defineProps<{
   history: RemediationTransaction[];
@@ -135,19 +135,37 @@ const handlePurgeClick = (item: QuarantineItem): void => {
 <template>
   <section class="history-view">
     <header class="page-header">
-      <div class="result-title">
-        <span class="result-symbol clean"><History :size="23" /></span>
-        <div>
-          <h1>隔离区、信任名单与回滚记录</h1>
-          <p>统一管理已隔离文件、内容指纹信任名单，以及支持一键撤销的修复记录。</p>
-        </div>
+      <div>
+        <h1>隔离与恢复中心</h1>
+        <p>统一管理隔离区文件、内容指纹信任名单，以及支持一键撤销的历史修复操作。</p>
       </div>
     </header>
 
-    <div class="history-summary">
-      <div><span>隔离区文件</span><p><b>{{ activeQuarantineCount }}</b><small> 项隔离中</small></p></div>
-      <div><span>信任名单</span><p><b>{{ activeTrustCount }}</b><small> 条生效中</small></p></div>
-      <div><span>可撤销修改</span><p><b>{{ history.filter((item) => item.status === 'applied').length }}</b><small> 条记录</small></p></div>
+    <div class="posture-kpi-grid three-col history-kpi-grid">
+      <div class="kpi-card" :class="activeQuarantineCount > 0 ? 'tone-warn' : 'tone-neutral'">
+        <div class="kpi-head-row">
+          <span>隔离区文件</span>
+          <span class="kpi-icon-chip"><PackageX :size="14" /></span>
+        </div>
+        <strong>{{ activeQuarantineCount }} <small>项隔离中</small></strong>
+        <p>隔离文件均保留完整原路径，随时可原位恢复</p>
+      </div>
+      <div class="kpi-card tone-accent">
+        <div class="kpi-head-row">
+          <span>信任名单</span>
+          <span class="kpi-icon-chip"><Fingerprint :size="14" /></span>
+        </div>
+        <strong>{{ activeTrustCount }} <small>条生效中</small></strong>
+        <p>基于 SHA-256 指纹校验，内容变更自动失效</p>
+      </div>
+      <div class="kpi-card tone-clean">
+        <div class="kpi-head-row">
+          <span>可撤销修改</span>
+          <span class="kpi-icon-chip"><CornerUpLeft :size="14" /></span>
+        </div>
+        <strong>{{ history.filter((item) => item.status === 'applied').length }} <small>条记录</small></strong>
+        <p>所有配置修改前均自动备份，支持一键回滚</p>
+      </div>
     </div>
 
     <div class="result-tabs-bar">
@@ -329,10 +347,13 @@ const handlePurgeClick = (item: QuarantineItem): void => {
       <div v-else-if="filteredScans.length === 0" class="table-empty"><span><b>没有匹配的扫描记录</b><small>请调整顶部搜索内容。</small></span></div>
       <template v-else>
         <article v-for="scan in filteredScans" :key="scan.id" class="history-row">
-          <span class="history-time"><Clock3 :size="17" />{{ formatTime(scan.completedAt) }}</span>
-          <span class="history-message">
-            <b>{{ scan.target.name }}</b>
-            <small>{{ scan.filesScanned }} 文件 · {{ scan.coverage.status === 'partial' ? '部分覆盖' : '完整覆盖' }}</small>
+          <span class="history-time"><Clock3 :size="15" />{{ formatTime(scan.completedAt) }}</span>
+          <span class="history-scan-target">
+            <AgentAvatar :name="scan.target.name" :adapter-id="scan.target.adapterId" size="sm" />
+            <span class="history-message">
+              <b>{{ scan.target.name }}</b>
+              <small>{{ scan.filesScanned }} 文件 · {{ scan.coverage.status === 'partial' ? '部分覆盖' : '完整覆盖' }}</small>
+            </span>
           </span>
           <span>{{ scan.counts.total }} 项（高危 {{ scan.counts.high }}）</span>
           <span class="mono-cell">

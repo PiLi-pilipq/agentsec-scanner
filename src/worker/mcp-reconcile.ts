@@ -359,6 +359,15 @@ const resolveCliProbeConfig = (params: HostCliProbeParams): HostCliProbeConfig |
       scopeDescription: '用户级 Codex 宿主视角',
     };
   }
+  if (params.adapterId === 'gemini-cli') {
+    return {
+      command: 'gemini',
+      args: ['mcp', 'list'],
+      label: 'gemini mcp list',
+      scope: 'user-host',
+      scopeDescription: '用户级 Gemini CLI 宿主视角',
+    };
+  }
   if (params.adapterId === 'project-workspace' && params.hasProjectMcpOrClaude) {
     return {
       command: 'claude',
@@ -371,9 +380,27 @@ const resolveCliProbeConfig = (params: HostCliProbeParams): HostCliProbeConfig |
   return undefined;
 };
 
+const SAFE_CLI_TOKEN_RE = /^[A-Za-z0-9_.-]+$/;
+
 const defaultRunner: CliExecRunner = async (command, args, options) => {
-  const { stdout } = await execFileAsync(command, [...args], options);
-  return { stdout };
+  try {
+    const { stdout } = await execFileAsync(command, [...args], options);
+    return { stdout };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    // On Windows, npm global CLIs (e.g. claude.cmd, gemini.cmd) cannot be executed directly via execFile without cmd.exe.
+    if (
+      process.platform === 'win32'
+      && (code === 'ENOENT' || code === 'EINVAL')
+      && SAFE_CLI_TOKEN_RE.test(command)
+      && args.every((arg) => SAFE_CLI_TOKEN_RE.test(arg))
+    ) {
+      const comspec = process.env.ComSpec || 'cmd.exe';
+      const { stdout } = await execFileAsync(comspec, ['/d', '/s', '/c', `${command}.cmd`, ...args], options);
+      return { stdout };
+    }
+    throw error;
+  }
 };
 
 export async function probeHostCliMcpReadOnly(
@@ -390,7 +417,7 @@ export async function probeHostCliMcpReadOnly(
   try {
     const { stdout } = await runner(probe.command, probe.args, {
       cwd: params.targetRoot,
-      timeout: 4_000,
+      timeout: 8_000,
       maxBuffer: 256 * 1024,
       windowsHide: true,
     });
