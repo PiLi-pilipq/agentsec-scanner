@@ -50,7 +50,7 @@ describe('quick scanner', () => {
     ]));
     expect(result.counts.high).toBeGreaterThanOrEqual(6);
     if (process.platform === 'win32') {
-      expect(result.coverage.analyzers.find((item) => item.id === 'filesystem-permissions')?.status).toBe('degraded');
+      expect(result.coverage.analyzers.find((item) => item.id === 'filesystem-permissions')?.status).toBe('completed');
     } else {
       expect(result.counts.safelyFixable).toBeGreaterThanOrEqual(1);
     }

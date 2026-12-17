@@ -79,6 +79,7 @@ import {
 } from './quick-rule-pack';
 import { loadRulePack } from './rule-pack-loader';
 import { parseToml } from './toml-lite';
+import { inspectWindowsFileAcl, MAX_WINDOWS_ACL_FILES_PER_SCAN } from './windows-acl';
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_HASH_BYTES = 50 * 1024 * 1024;
@@ -1743,6 +1744,7 @@ export async function scanTarget(
   const scanCache = getSharedScanCache(dataDir);
   const deepManifestEntries: string[] = [];
   let filesScanned = 0;
+  let windowsAclChecksUsed = 0;
 
   // Overlap signed deep-analyzer subprocess with the main file loop whenever we know
   // this target does not have a cached deep result (or as soon as a regular file misses cache).
@@ -2140,8 +2142,34 @@ export async function scanTarget(
           recipeId: 'tighten-file-permissions',
         }], findings, seen, analyzers, 'filesystem-permissions');
         if (process.platform === 'win32') {
-          permissionAnalyzer.status = 'degraded';
-          permissionAnalyzer.reasons.add('Windows ACL 检查需要平台适配器，未使用 POSIX mode 代替');
+          if (windowsAclChecksUsed < MAX_WINDOWS_ACL_FILES_PER_SCAN) {
+            windowsAclChecksUsed += 1;
+            const aclResult = await inspectWindowsFileAcl(filePath);
+            if (aclResult.status === 'ok') {
+              if (aclResult.assessment.overbroad) {
+                addDrafts([{
+                  ruleId: 'PERM-001',
+                  severity: aclResult.assessment.severity,
+                  category: 'configuration',
+                  title: aclResult.assessment.severity === 'high'
+                    ? '敏感配置文件对宽泛用户组开放了写入/完全控制权限'
+                    : '敏感配置文件的 Windows ACL 访问权限过宽',
+                  explanation: '该敏感文件授权了 Everyone、Users 或 Authenticated Users 等宽泛账户组访问，同一台设备上的其他账户可能读取或篡改配置与凭据。',
+                  recommendation: '右键文件 → 属性 → 安全 → 高级，禁用继承并移除 Everyone / Users 等宽泛组权限，仅保留当前用户与系统管理员。',
+                  relativePath,
+                  selector: 'filesystem.permissions',
+                  summary: aclResult.assessment.summary,
+                  fixability: 'manual',
+                }], findings, seen, analyzers, 'filesystem-permissions');
+              }
+            } else {
+              permissionAnalyzer.status = 'degraded';
+              permissionAnalyzer.reasons.add(aclResult.reason);
+            }
+          } else {
+            permissionAnalyzer.status = 'degraded';
+            permissionAnalyzer.reasons.add(`单次扫描 Windows ACL 检查达到上限（${MAX_WINDOWS_ACL_FILES_PER_SCAN} 个敏感文件）`);
+          }
         }
       }
 
