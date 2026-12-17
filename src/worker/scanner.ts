@@ -78,6 +78,7 @@ import {
   type TextRule,
 } from './quick-rule-pack';
 import { loadRulePack } from './rule-pack-loader';
+import { stripLogicalRootPrefix } from './target-paths';
 import { parseToml } from './toml-lite';
 import { inspectWindowsFileAcl, MAX_WINDOWS_ACL_FILES_PER_SCAN } from './windows-acl';
 
@@ -1448,16 +1449,29 @@ const executableMagic = (buffer: Buffer): 'PE' | 'ELF' | 'Mach-O' | undefined =>
   return undefined;
 };
 
-const analyzeBinaryMagic = (buffer: Buffer, relativePath: string): FindingDraft[] => {
+const HOST_MANAGED_SKILL_ROOT_RE = /(?:^|\/)(?:skills\/\.system|builtin\/skills)(?:\/|$)/i;
+const HOST_PLUGIN_BINARY_PATH_RE = /(?:^|\/)(?:plugin_bin|plugin_data|globalstorage|plugins|extensions)\//i;
+const SKILL_EXECUTABLE_FILE_EXT_RE = /\.(?:js|mjs|cjs|ts|mts|cts|jsx|tsx|py|sh|bash|zsh|ps1|psm1|bat|cmd|rb|pl|php|exe|dll|so|dylib|bin|wasm)$/i;
+
+const analyzeBinaryMagic = (buffer: Buffer, relativePath: string, inSkill = true): FindingDraft[] => {
   const magic = executableMagic(buffer);
   if (!magic) return [];
   const extension = path.extname(relativePath).toLowerCase();
   const expected = magic === 'PE' ? new Set(['.exe', '.dll', '.sys']) : magic === 'ELF' ? new Set(['.so', '.elf', '.bin', '']) : new Set(['.dylib', '.app', '.bin', '']);
-  const findings = [structuredFinding(
-    'BINARY_FILE_DETECTED', 'medium', 'skill', '扩展Skill包含本机可执行文件',
-    '本机程序无法仅通过文本规则确认其真实行为。', '核验发布者、代码签名和哈希，并运行 YARA/字节码深度分析。',
-    relativePath, 'file.magic', `文件魔数表明它是 ${magic} 可执行文件。`,
-  )];
+  const cleanPath = stripLogicalRootPrefix(relativePath).innerPath;
+  const isHostPluginBinary = !inSkill && expected.has(extension) && HOST_PLUGIN_BINARY_PATH_RE.test(cleanPath);
+  const findings = [isHostPluginBinary
+    ? structuredFinding(
+      'BINARY_FILE_DETECTED', 'low', 'skill', '宿主插件目录包含本机可执行文件',
+      '该可执行文件位于宿主或 IDE 扩展插件运行目录中，静态文本引擎无法直接审计其内部逻辑。',
+      '确认其来自您已安装的官方插件或可信扩展即可；如来源不明请核验数字签名并移除对应插件。',
+      relativePath, 'file.magic:host-plugin', `宿主插件目录中检测到 ${magic} 可执行文件。`,
+    )
+    : structuredFinding(
+      'BINARY_FILE_DETECTED', 'medium', 'skill', '扩展Skill包含本机可执行文件',
+      '本机程序无法仅通过文本规则确认其真实行为。', '核验发布者、代码签名和哈希，并运行 YARA/字节码深度分析。',
+      relativePath, 'file.magic', `文件魔数表明它是 ${magic} 可执行文件。`,
+    )];
   if (!expected.has(extension)) findings.push(structuredFinding(
     'FILE_MAGIC_MISMATCH', 'high', 'skill', '扩展文件类型与真实内容不一致',
     '可执行文件可能通过伪造扩展名隐藏。', '立即隔离该文件并执行深度恶意软件分析。',
@@ -2283,7 +2297,7 @@ export async function scanTarget(
             const binaryAnalyzer = analyzerById.get('binary-magic')!;
             binaryAnalyzer.objectsDiscovered += 1;
             binaryAnalyzer.objectsScanned += 1;
-            recordDrafts(analyzeBinaryMagic(buffer, relativePath), binaryAnalyzer.id);
+            recordDrafts(analyzeBinaryMagic(buffer, relativePath, skillPath), binaryAnalyzer.id);
           } catch { addSkip(inventory.skipped, 'unreadable'); }
         } else {
           threatAnalyzer.status = 'degraded';
@@ -2642,12 +2656,37 @@ export async function scanTarget(
   addDrafts(analyzeSupplyChainArtifacts(allRelPaths, manifestContents, skillRoots), findings, seen, analyzers, supplyChainStaticAnalyzer.id);
 
   for (const [skillRoot, digests] of skillFileDigests.entries()) {
+    const cleanSkillRoot = stripLogicalRootPrefix(skillRoot).innerPath;
+    const managedByHost = HOST_MANAGED_SKILL_ROOT_RE.test(cleanSkillRoot);
+    const matchesSkillRoot = (candidatePath: string): boolean =>
+      skillRoot === '' || candidatePath === skillRoot || candidatePath.startsWith(`${skillRoot}/`);
+    const skillRiskRules = new Set<string>();
+    const skillHighRules = new Set<string>();
+    for (const finding of findings) {
+      if (finding.ruleId === 'SKILL-RUG-PULL-DETECTED') continue;
+      if (!matchesSkillRoot(finding.evidence.relativePath)) continue;
+      if (finding.severity === 'high' || finding.severity === 'medium') {
+        skillRiskRules.add(finding.ruleId);
+      }
+      if (finding.severity === 'high') {
+        skillHighRules.add(finding.ruleId);
+      }
+    }
+    const skillScripts = inventory.items
+      .filter((item) => item.withinPrimaryRoot && matchesSkillRoot(item.relativePath) && SKILL_EXECUTABLE_FILE_EXT_RE.test(item.relativePath))
+      .map((item) => item.relativePath)
+      .sort();
     pinningArtifacts.push({
       kind: 'skill',
       key: `skill:${skillRoot || '.'}`,
       label: `扩展Skill ${skillRoot || target.summary.name}`,
       relativePath: skillRoot ? `${skillRoot}/SKILL.md` : 'SKILL.md',
       digest: hashPinningValue([...digests].sort()),
+      managedByHost,
+      ...(target.summary.detectedVersion ? { hostVersion: target.summary.detectedVersion } : {}),
+      riskRuleIds: [...skillRiskRules].sort(),
+      highRiskRuleIds: [...skillHighRules].sort(),
+      scriptFiles: skillScripts,
     });
   }
 

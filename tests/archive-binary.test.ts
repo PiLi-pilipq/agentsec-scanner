@@ -5,6 +5,12 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gzipSync } from 'node:zlib';
 
+import {
+  computeSecurityScore,
+  isHostPluginBinaryNotice,
+  isStandaloneCapabilityNotice,
+  summarizeEffectiveRisks,
+} from '../src/renderer/utils/score';
 import type { InternalTarget } from '../src/worker/discovery';
 import { scanTarget } from '../src/worker/scanner';
 
@@ -101,6 +107,59 @@ describe('archive and binary structural analysis', () => {
     expect(result.findings.map((finding) => finding.ruleId)).toEqual(expect.arrayContaining([
       'BINARY_FILE_DETECTED', 'FILE_MAGIC_MISMATCH',
     ]));
+  });
+
+  it('treats legitimate host plugin binaries as non-scoring notices while keeping skill and disguised binaries as risks', async () => {
+    const target = await makeTarget('agentsec-host-binary-');
+    const pluginBinDir = path.join(target.rootPath, 'plugin_bin', 'gdrive');
+    const globalStorageDir = path.join(target.rootPath, 'globalStorage', 'eamodio.gitlens');
+    await mkdir(pluginBinDir, { recursive: true });
+    await mkdir(globalStorageDir, { recursive: true });
+    await writeFile(path.join(pluginBinDir, 'gdrive.exe'), Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+    await writeFile(path.join(globalStorageDir, 'gk.exe'), Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+
+    const cleanHostResult = await scanTarget(target, () => undefined);
+    const hostBinFindings = cleanHostResult.findings.filter((f) => f.ruleId === 'BINARY_FILE_DETECTED');
+    expect(hostBinFindings).toHaveLength(2);
+    for (const f of hostBinFindings) {
+      expect(f.severity).toBe('low');
+      expect(f.evidence.selector).toBe('file.magic:host-plugin');
+      expect(isHostPluginBinaryNotice(f, cleanHostResult.findings)).toBe(true);
+      expect(isStandaloneCapabilityNotice(f, cleanHostResult.findings)).toBe(true);
+    }
+    expect(summarizeEffectiveRisks(cleanHostResult).total).toBe(0);
+    expect(summarizeEffectiveRisks(cleanHostResult).notices).toBe(2);
+    expect(computeSecurityScore(cleanHostResult)).toBe(
+      computeSecurityScore({ ...cleanHostResult, findings: [] }),
+    );
+    expect(computeSecurityScore({
+      ...cleanHostResult,
+      coverage: { ...cleanHostResult.coverage, status: 'complete' },
+    })).toBe(100);
+
+    // Disguised executable inside plugin_bin and genuine binary inside a user skill MUST remain real risks
+    const skillDir = path.join(target.rootPath, 'skills', 'custom');
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(path.join(pluginBinDir, 'fake.so'), Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+    await writeFile(path.join(skillDir, 'tool.exe'), Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+
+    const riskyResult = await scanTarget(target, () => undefined);
+    const disguised = riskyResult.findings.find(
+      (f) => f.ruleId === 'FILE_MAGIC_MISMATCH' && f.evidence.relativePath === 'plugin_bin/gdrive/fake.so',
+    );
+    const disguisedBinary = riskyResult.findings.find(
+      (f) => f.ruleId === 'BINARY_FILE_DETECTED' && f.evidence.relativePath === 'plugin_bin/gdrive/fake.so',
+    );
+    const skillBinary = riskyResult.findings.find(
+      (f) => f.ruleId === 'BINARY_FILE_DETECTED' && f.evidence.relativePath === 'skills/custom/tool.exe',
+    );
+    expect(disguised?.severity).toBe('high');
+    expect(disguisedBinary?.severity).toBe('medium');
+    expect(disguisedBinary?.evidence.selector).toBe('file.magic');
+    expect(isStandaloneCapabilityNotice(disguisedBinary!, riskyResult.findings)).toBe(false);
+    expect(skillBinary?.severity).toBe('medium');
+    expect(skillBinary?.evidence.selector).toBe('file.magic');
+    expect(isStandaloneCapabilityNotice(skillBinary!, riskyResult.findings)).toBe(false);
   });
 
   it('checks TAR/TGZ paths, links and executable entries without writing extracted files', async () => {

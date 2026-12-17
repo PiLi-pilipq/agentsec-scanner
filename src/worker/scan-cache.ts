@@ -8,7 +8,7 @@ import type { HostDefaultPolicy } from './asset-inventory';
 import type { DeepPluginResult } from './deep-plugin';
 import type { ObservedMcpRecord } from './mcp-reconcile';
 
-export const SCAN_CACHE_ENGINE_VERSION = 'v2026.12.1-perf2';
+export const SCAN_CACHE_ENGINE_VERSION = 'v2026.12.2-precision1';
 const MAX_FILE_CACHE_ROWS = 60_000;
 
 export interface CachedFindingDraft {
