@@ -909,7 +909,7 @@ const setMaxFileBytes = (bytes: number): void => emit('update-scan-option', 'max
             <div class="settings-card-head">
               <div>
                 <h2>核心引擎运行自检</h2>
-                <p>实时验证本地静态分析流水线、Ed25519 插件完整性签名与离线模型就绪状态。</p>
+                <p>实时检查本地检测引擎完整性、离线防注入模型与多语言代码分析组件状态。</p>
               </div>
               <button type="button" class="secondary-action compact-action" :disabled="diagnosticsLoading" @click="emit('refresh-diagnostics')">
                 <RefreshCw :size="13" :class="{ spin: diagnosticsLoading }" />重新自检
@@ -919,9 +919,9 @@ const setMaxFileBytes = (bytes: number): void => emit('update-scan-option', 'max
             <div class="diag-list">
               <div class="diag-row">
                 <div class="diag-main">
-                  <b>深度检测引擎校验（Ed25519）</b>
+                  <b>深度检测引擎完整性校验</b>
                   <span v-if="diagnostics?.deepPluginVerified">
-                    {{ diagnostics.deepPluginId }} · v{{ diagnostics.deepPluginVersion }} · 校验摘要 <code>{{ diagnostics.deepPluginSha256?.slice(0, 16) }}…</code>
+                    内置深度检测组件 v{{ diagnostics.deepPluginVersion }} · 数字签名与完整性校验正常
                   </span>
                   <span v-else>{{ diagnostics?.deepPluginError || '正在校验组件完整性…' }}</span>
                 </div>
@@ -968,19 +968,31 @@ const setMaxFileBytes = (bytes: number): void => emit('update-scan-option', 'max
           <section class="settings-card">
             <div class="settings-card-head">
               <div>
-                <h2>本地隐私架构与开源致谢</h2>
-                <p>默认 100% 离线运行；任何修改与隔离均先创建可逆备份并保留 SHA-256 校验记录。</p>
+                <h2>隐私与本地安全承诺</h2>
+                <p>面向个人与团队的纯本地桌面安全保护，所有体检与修复全程受控可逆。</p>
               </div>
             </div>
-            <div class="about-credits-body">
-              <p>规则设计、安全分类与解析组件参考或使用了以下宽松许可开源项目（详见仓库 <code>THIRD_PARTY_NOTICES.md</code>）：</p>
-              <div class="credit-chips">
-                <span>NVIDIA / SkillSpector (Apache-2.0)</span>
-                <span>Cisco Skill &amp; MCP Scanner (Apache-2.0)</span>
-                <span>Snyk Agent-Scan (Apache-2.0)</span>
-                <span>Tree-sitter WASM (MIT)</span>
-                <span>ONNX Runtime (MIT)</span>
-                <span>Fontsource Variable Fonts (OFL-1.1)</span>
+            <div class="privacy-pillars">
+              <div class="privacy-pillar">
+                <span class="privacy-pillar-icon"><ShieldCheck :size="15" /></span>
+                <div>
+                  <b>默认纯离线运行</b>
+                  <span>扫描与修复均在本机完成，不向外部上传配置文件、对话内容或访问密钥。</span>
+                </div>
+              </div>
+              <div class="privacy-pillar">
+                <span class="privacy-pillar-icon"><RotateCcw :size="15" /></span>
+                <div>
+                  <b>所有变更均可撤销</b>
+                  <span>修改配置前自动创建备份，隔离文件不会直接删除，随时可在「隔离与恢复」中一键还原。</span>
+                </div>
+              </div>
+              <div class="privacy-pillar">
+                <span class="privacy-pillar-icon"><Eye :size="15" /></span>
+                <div>
+                  <b>敏感信息自动脱敏</b>
+                  <span>预览风险原文与导出报告时自动隐藏密钥与本地路径，避免敏感信息二次泄露。</span>
+                </div>
               </div>
             </div>
           </section>

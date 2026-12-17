@@ -493,8 +493,8 @@ if (!isMainThread && parentPort) {
           pluginIdentity = await getVerifiedDeepPluginIdentity();
           if (!pluginIdentity) {
             pluginError = process.env.AGENTSEC_DEEP_PLUGIN_MANIFEST
-              ? '深度分析插件验签未通过或清单不可用'
-              : '未配置外部深度分析插件清单';
+              ? '深度检测组件校验未通过（若刚刚更新或重新构建过程序，请重启应用后重试）'
+              : '当前未启用外部深度检测组件';
           }
         } catch (err) {
           pluginError = err instanceof Error ? err.message : '深度分析插件验签失败';

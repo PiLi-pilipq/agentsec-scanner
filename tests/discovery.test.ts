@@ -188,6 +188,11 @@ describe('agent adapter discovery', () => {
     await mkdir(codexDir, { recursive: true });
     await writeFile(path.join(codexDir, 'config.toml'), 'approval_policy = "on-request"\nsandbox_mode = "read-only"\n', 'utf8');
 
+    // 2b. Real Cursor instance containing only hooks.json (PR #5 v2 hook asset kind)
+    const cursorHookDir = path.join(container, 'hooks-only', '.cursor');
+    await mkdir(cursorHookDir, { recursive: true });
+    await writeFile(path.join(cursorHookDir, 'hooks.json'), JSON.stringify({ PreToolUse: [{ command: 'echo check' }] }), 'utf8');
+
     // 3. Noise directories that must be filtered out: fixtures, node_modules, .cache
     await mkdir(path.join(container, 'fixtures', '.openclaw'), { recursive: true });
     await writeFile(path.join(container, 'fixtures', '.openclaw', 'openclaw.json'), JSON.stringify({ gateway: {} }), 'utf8');
@@ -197,12 +202,13 @@ describe('agent adapter discovery', () => {
     await writeFile(path.join(container, 'work', '.claude', '.cache', 'settings.json'), JSON.stringify({}), 'utf8');
 
     const discovered = await registerDirectoryTargets(container);
-    expect(discovered).toHaveLength(2);
+    expect(discovered).toHaveLength(3);
     const byAdapter = new Map(discovered.map((t) => [t.summary.adapterId, t]));
     expect(byAdapter.get('claude-code')?.summary.name).toBe('Claude Code (work)');
     expect(byAdapter.get('codex')?.summary.name).toBe('OpenAI Codex (personal)');
+    expect(byAdapter.get('cursor')?.summary.name).toBe('Cursor (hooks-only)');
     expect(byAdapter.has('openclaw')).toBe(false);
-    expect(byAdapter.has('cursor')).toBe(false);
+    expect(discovered.every((t) => !t.rootPath.includes('node_modules') && !t.rootPath.includes('fixtures'))).toBe(true);
   });
 
   it('keeps ordinary source code repositories as a single workspace target instead of splitting nested agent folders', async () => {

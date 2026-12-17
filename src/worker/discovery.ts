@@ -1117,7 +1117,14 @@ const isStrongRecognizedInstance = (
     if (!asset || isBackgroundAsset(asset)) continue;
     if (
       (asset.confidence === 'high' || asset.confidence === 'medium')
-      && (asset.kind === 'configuration' || asset.kind === 'mcp' || asset.kind === 'skill' || asset.kind === 'instruction')
+      && (
+        asset.kind === 'configuration'
+        || asset.kind === 'mcp'
+        || asset.kind === 'hook'
+        || asset.kind === 'subagent'
+        || asset.kind === 'skill'
+        || asset.kind === 'instruction'
+      )
     ) {
       return true;
     }
