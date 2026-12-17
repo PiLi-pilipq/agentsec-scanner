@@ -24,6 +24,11 @@ export interface PinningArtifact {
   label: string;
   relativePath: string;
   digest: string;
+  managedByHost?: boolean;
+  hostVersion?: string;
+  riskRuleIds?: readonly string[];
+  highRiskRuleIds?: readonly string[];
+  scriptFiles?: readonly string[];
 }
 
 interface StoredBaselineEntry {
@@ -32,6 +37,10 @@ interface StoredBaselineEntry {
   relativePath: string;
   digest: string;
   updatedAt: string;
+  managedByHost?: boolean;
+  hostVersion?: string;
+  riskRuleIds?: string[];
+  scriptFiles?: string[];
 }
 
 interface StoredBaselineFile {
@@ -473,18 +482,59 @@ export async function analyzeRugPullDrift(
 
   for (const artifact of artifacts) {
     const prior = previous?.entries[artifact.key];
-    if (prior && prior.digest !== artifact.digest) {
+    const currentRiskRules = [...new Set(artifact.riskRuleIds ?? [])].sort();
+    const currentHighRules = [...new Set(artifact.highRiskRuleIds ?? [])].sort();
+    const currentScripts = [...new Set(artifact.scriptFiles ?? [])].sort();
+    const hasPriorPosture = prior !== undefined
+      && Array.isArray(prior.riskRuleIds)
+      && Array.isArray(prior.scriptFiles);
+    const priorRiskSet = new Set(prior?.riskRuleIds ?? []);
+    const priorScriptSet = new Set(prior?.scriptFiles ?? []);
+
+    const addedRiskRules = hasPriorPosture
+      ? currentRiskRules.filter((ruleId) => !priorRiskSet.has(ruleId))
+      : currentHighRules;
+    const addedScripts = hasPriorPosture
+      ? currentScripts.filter((scriptPath) => !priorScriptSet.has(scriptPath))
+      : [];
+
+    const digestChanged = prior !== undefined && prior.digest !== artifact.digest;
+    const isHostManagedSkill = artifact.kind === 'skill' && artifact.managedByHost === true;
+    const hasRiskEscalation = addedRiskRules.length > 0 || addedScripts.length > 0 || currentHighRules.length > 0;
+
+    const shouldReportDrift = prior !== undefined && (
+      isHostManagedSkill
+        ? (digestChanged && hasRiskEscalation) || addedScripts.length > 0
+        : digestChanged || addedScripts.length > 0
+    );
+
+    if (shouldReportDrift) {
       const isMcp = artifact.kind === 'mcp';
+      const escalationParts: string[] = [];
+      if (addedRiskRules.length > 0) {
+        escalationParts.push(`新增风险规则：${addedRiskRules.slice(0, 4).join('、')}`);
+      }
+      if (addedScripts.length > 0) {
+        escalationParts.push(`新增可执行脚本：${addedScripts.slice(0, 3).join('、')}`);
+      }
+      const fingerprintDelta = digestChanged
+        ? `组件指纹从 ${prior.digest.slice(0, 12)} 变更为 ${artifact.digest.slice(0, 12)}`
+        : '检测到新增可执行脚本文件';
+      const summary = escalationParts.length > 0
+        ? `${fingerprintDelta}（${escalationParts.join('；')}）。`
+        : `${fingerprintDelta}。`;
       findings.push({
         ruleId: isMcp ? 'MCP-RUG-PULL-DETECTED' : 'SKILL-RUG-PULL-DETECTED',
         severity: 'high',
         category: isMcp ? 'mcp' : 'skill',
         title: isMcp ? '检测到 MCP 工具定义发生基线漂移（疑似 Rug-Pull）' : '检测到扩展Skill内容发生基线漂移（疑似篡改）',
-        explanation: `${artifact.label} 的命令、描述或脚本摘要与上次本地基线不一致，可能发生自动更新篡改或供应链投毒。`,
+        explanation: isHostManagedSkill
+          ? `${artifact.label} 虽位于宿主内置技能目录，但本次变更伴随新的安全风险或可执行脚本引入，存在本地篡改或供应链投毒风险。`
+          : `${artifact.label} 的命令、描述或脚本摘要与上次本地基线不一致，可能发生自动更新篡改或供应链投毒。`,
         recommendation: '对比该组件近期变更内容，确认是否为本人主动升级；若非预期变更请立即停用并回滚。',
         relativePath: artifact.relativePath,
         selector: `pinning:${artifact.key}`,
-        summary: `组件指纹从 ${prior.digest.slice(0, 12)} 变更为 ${artifact.digest.slice(0, 12)}。`,
+        summary,
         fixability: 'manual',
       });
     }
@@ -494,6 +544,9 @@ export async function analyzeRugPullDrift(
       relativePath: artifact.relativePath,
       digest: artifact.digest,
       updatedAt: now,
+      ...(artifact.managedByHost ? { managedByHost: true } : {}),
+      ...(artifact.hostVersion ? { hostVersion: artifact.hostVersion } : {}),
+      ...(artifact.kind === 'skill' ? { riskRuleIds: currentRiskRules, scriptFiles: currentScripts } : {}),
     };
   }
 

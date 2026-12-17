@@ -621,7 +621,7 @@ watch(
               <span v-if="activeCounts.low > 0" class="hero-sev-inline low">{{ activeCounts.low }} 低</span>
             </template>
             <template v-if="isPartialCoverage && !isEmptyScan"><span class="sub-dot">·</span><button type="button" class="inline-coverage-chip" @click="activeTab = activeTab === 'engines' ? 'findings' : 'engines'"><CircleAlert :size="12" />部分扫描（跳过 {{ result.coverage.filesSkipped }} 文件）</button></template>
-            <template v-if="activeCounts.notices > 0"><span class="sub-dot">·</span><button type="button" class="inline-link-btn" @click="activeTab = 'findings'; severityFilter = 'notices'">{{ activeCounts.notices }} 项联网提示</button></template>
+            <template v-if="activeCounts.notices > 0"><span class="sub-dot">·</span><button type="button" class="inline-link-btn" @click="activeTab = 'findings'; severityFilter = 'notices'">{{ activeCounts.notices }} 项能力提示</button></template>
             <template v-if="(result.trustedSuppressedCount ?? 0) > 0"><span class="sub-dot">·</span><button type="button" class="inline-link-btn" @click="emit('open-security-center', 'trust')">已信任 {{ result.trustedSuppressedCount }} 项</button></template>
           </p>
         </div>
@@ -774,7 +774,7 @@ watch(
             :class="{ active: severityFilter === 'notices' }"
             @click="severityFilter = severityFilter === 'notices' ? 'all' : 'notices'"
           >
-            <Info :size="12" />联网提示 ({{ activeCounts.notices }})
+            <Info :size="12" />能力提示 ({{ activeCounts.notices }})
           </button>
           <button
             v-if="owaspFilter"
@@ -808,7 +808,7 @@ watch(
               severityFilter === 'suppressed'
                 ? '已隐藏列表'
                 : severityFilter === 'notices'
-                  ? '常规联网提示'
+                  ? '常规能力提示'
                   : '待处理风险'
             }}（{{ filteredFindings.length }}）
           </span>

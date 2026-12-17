@@ -30,10 +30,26 @@ export const hasSubstantiveCoverageGap = (result: ScanResult): boolean =>
   && result.coverage.status === 'partial'
   && (getSubstantiveIncompleteAnalyzers(result).length > 0 || getSubstantiveSkippedFileCount(result) > 0);
 
+export const isHostPluginBinaryNotice = (
+  finding: Finding,
+  allFindings: readonly Finding[],
+): boolean => {
+  if (finding.ruleId !== 'BINARY_FILE_DETECTED' || finding.evidence.selector !== 'file.magic:host-plugin') {
+    return false;
+  }
+  return !allFindings.some(
+    (other) =>
+      other.id !== finding.id
+      && other.evidence.relativePath === finding.evidence.relativePath
+      && other.severity === 'high',
+  );
+};
+
 export const isStandaloneCapabilityNotice = (
   finding: Finding,
   allFindings: readonly Finding[],
 ): boolean => {
+  if (isHostPluginBinaryNotice(finding, allFindings)) return true;
   if (finding.ruleId !== 'DATA_EXFIL_NETWORK_REQUESTS') return false;
   return !allFindings.some(
     (other) =>
@@ -72,9 +88,14 @@ export const computeSecurityScore = (
   suppressedIds: readonly string[] = [],
 ): number => {
   if (result.filesScanned === 0) return 0;
+  const active = result.findings.filter(
+    (item) => !isFindingSuppressed(result.target.id, item.id, suppressedIds),
+  );
   const { high, medium, low, notices } = summarizeEffectiveRisks(result, suppressedIds);
+  const nonScoringHostNotices = active.filter((item) => isHostPluginBinaryNotice(item, active)).length;
+  const scoringNotices = Math.max(0, notices - nonScoringHostNotices);
 
-  const riskPenalty = high * 12 + medium * 4 + low * 1 + Math.min(4, notices);
+  const riskPenalty = high * 12 + medium * 4 + low * 1 + Math.min(4, scoringNotices);
   const baseScore = Math.max(8, 100 - Math.min(92, riskPenalty));
   if (!hasSubstantiveCoverageGap(result)) return baseScore;
 
